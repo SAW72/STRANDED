@@ -70,7 +70,7 @@
     "ethereumjs-wallet": "^1.0.1",
     "glob": "^13.0.6",
     "graphlib": "^2.1.8",
-    "hardhat": "^2.9.1",
+    "hardhat": "^2.30.0",
     "hardhat-exposed": "^0.3.13",
     "hardhat-gas-reporter": "^1.0.9",
     "hardhat-ignore-warnings": "^0.2.0",
