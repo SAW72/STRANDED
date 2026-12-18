@@ -1,8 +1,8 @@
 import http from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { clientIp } from "./clientIp.mjs";
-import { INVALID_JSON_MESSAGE, RELAYER_PAUSED_MESSAGE, fail, toPublicError } from "./httpError.mjs";
-import { RELAYER_PAUSED } from "./killSwitch.mjs";
+import { ARB_SEPOLIA_ONLY, INVALID_JSON_MESSAGE, RELAYER_PAUSED_MESSAGE, fail, toPublicError } from "./httpError.mjs";
+import { RELAYER_PAUSED, isSupportedTestnetChain } from "./killSwitch.mjs";
 import { parseQuoteBody, parseRescueUser } from "./quoteRequest.mjs";
 import { errorFromLimit } from "./rescueLimit.mjs";
 
@@ -79,6 +79,33 @@ export function readBody(req) {
   });
 }
 
+function readOptionalJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      if (!raw.trim()) {
+        resolve({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          reject(fail(400, "invalid_json", INVALID_JSON_MESSAGE));
+          return;
+        }
+        resolve(parsed);
+      } catch {
+        reject(fail(400, "invalid_json", INVALID_JSON_MESSAGE));
+      }
+    });
+    req.on("error", () => {
+      reject(fail(400, "invalid_json", INVALID_JSON_MESSAGE));
+    });
+  });
+}
+
 function sendPublic(res, req, err, corsHeaders) {
   const pub = toPublicError(err);
   if (pub.status >= 500 && !(err && err.error)) {
@@ -100,7 +127,7 @@ function requestIp(req, trustedProxyHops) {
  * a slot. 429 responses use the same CORS headers as the rest of the API.
  *
  * @param {object} deps
- * @param {{ isPaused: Function, pause: Function, unpause: Function }} deps.killSwitch
+ * @param {{ isPaused: Function, pause: Function, unpause: Function, status?: Function }} deps.killSwitch
  * @param {string} [deps.adminSecret]
  * @param {string[] | string} [deps.allowedOrigins]
  * @param {() => Promise<object>} deps.liveStatus
@@ -121,8 +148,8 @@ export function createRelayerApp(deps) {
   const defaultChainId = Number(deps.chainId ?? 421614);
   const trustedProxyHops = Number.isInteger(deps.trustedProxyHops) ? deps.trustedProxyHops : 1;
 
-  function refuseIfPaused(res, req) {
-    if (!killSwitch.isPaused()) return false;
+  function refuseIfPaused(res, req, chainId) {
+    if (!killSwitch.isPaused(chainId)) return false;
     json(res, req, 503, { ok: false, error: RELAYER_PAUSED, message: RELAYER_PAUSED_MESSAGE }, corsHeaders);
     return true;
   }
@@ -130,6 +157,9 @@ export function createRelayerApp(deps) {
   async function healthBody() {
     const live = await liveStatus();
     const body = { ...live, paused: killSwitch.isPaused() };
+    if (typeof killSwitch.status === "function") {
+      body.killSwitch = killSwitch.status();
+    }
     if (limiter) {
       body.rescueLimits = { ...limiter.publicConfig(), trustedProxyHops };
     }
@@ -167,9 +197,23 @@ export function createRelayerApp(deps) {
           json(res, req, 401, { ok: false, error: "unauthorized" }, corsHeaders);
           return;
         }
-        if (path.endsWith("/pause")) killSwitch.pause();
-        else killSwitch.unpause();
-        json(res, req, 200, { ok: true, paused: killSwitch.isPaused() }, corsHeaders);
+        try {
+          const body = await readOptionalJsonBody(req);
+          const rawChainId = body.chainId ?? url.searchParams.get("chainId");
+          const hasChainId = rawChainId !== undefined && rawChainId !== null && String(rawChainId).trim() !== "";
+          const chainId = hasChainId ? Number(rawChainId) : undefined;
+          if (path.endsWith("/pause")) killSwitch.pause(chainId);
+          else killSwitch.unpause(chainId);
+          const payload = {
+            ok: true,
+            paused: killSwitch.isPaused(),
+            ...(hasChainId ? { chainId, chainPaused: killSwitch.isPaused(chainId) } : {}),
+            ...(typeof killSwitch.status === "function" ? { killSwitch: killSwitch.status() } : {}),
+          };
+          json(res, req, 200, payload, corsHeaders);
+        } catch (err) {
+          sendPublic(res, req, err, corsHeaders);
+        }
         return;
       }
 
@@ -178,6 +222,7 @@ export function createRelayerApp(deps) {
         try {
           const body = await readBody(req);
           const parsed = parseQuoteBody(body, { defaultChainId });
+          if (refuseIfPaused(res, req, parsed.chainId)) return;
           if (limiter) {
             const decision = await limiter.check(parsed.user, requestIp(req, trustedProxyHops));
             const limited = errorFromLimit(decision);
@@ -196,6 +241,14 @@ export function createRelayerApp(deps) {
         try {
           const body = await readBody(req);
           const user = parseRescueUser(body);
+          const rawOrderChainId = body.order && body.order.chainId;
+          const hasOrderChainId =
+            rawOrderChainId !== undefined && rawOrderChainId !== null && String(rawOrderChainId).trim() !== "";
+          const reqChainId = hasOrderChainId ? Number(rawOrderChainId) : defaultChainId;
+          if (hasOrderChainId && !isSupportedTestnetChain(reqChainId)) {
+            throw fail(400, "wrong_chain", ARB_SEPOLIA_ONLY);
+          }
+          if (refuseIfPaused(res, req, reqChainId)) return;
           if (limiter) {
             gate = await limiter.begin(user, requestIp(req, trustedProxyHops));
             if (!gate.ok) throw errorFromLimit(gate.decision);

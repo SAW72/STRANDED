@@ -71,3 +71,90 @@ describe("relayer HTTP kill switch", () => {
     });
   });
 });
+
+describe("relayer HTTP per-chain kill switch", () => {
+  it("supports per-chain pause/unpause for 421614 and 84532, refuses mainnet, and exposes status on /health", async () => {
+    await withServer(
+      { adminSecret: "s3cret", killSwitch: createKillSwitch({ initial: false }) },
+      async ({ url, quoteCalls, rescueCalls }) => {
+        const pauseBase = await req(url, "/v1/admin/pause", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-admin-secret": "s3cret" },
+          body: JSON.stringify({ chainId: 84532 }),
+        });
+        assert.equal(pauseBase.status, 200);
+        assert.equal(pauseBase.body.paused, false);
+        assert.equal(pauseBase.body.chainId, 84532);
+        assert.equal(pauseBase.body.chainPaused, true);
+        assert.equal(pauseBase.body.killSwitch.chains["84532"], true);
+        assert.equal(pauseBase.body.killSwitch.chains["421614"], false);
+
+        // Arb Sepolia still works while only Base Sepolia is paused
+        const quoteArb = await req(url, "/v1/quotes", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            user: "0x1111111111111111111111111111111111111111",
+            amountIn: "1000",
+            chainId: 421614,
+          }),
+        });
+        assert.equal(quoteArb.status, 200);
+        assert.equal(quoteCalls(), 1);
+
+        // Pause Arb Sepolia -> returns 503 for Arb Sepolia quotes & rescues
+        const pauseArb = await req(url, "/v1/admin/pause?chainId=421614", {
+          method: "POST",
+          headers: { "x-admin-secret": "s3cret" },
+        });
+        assert.equal(pauseArb.status, 200);
+        assert.equal(pauseArb.body.chainPaused, true);
+
+        const health = await req(url, "/health");
+        assert.equal(health.status, 200);
+        assert.equal(health.body.paused, false);
+        assert.equal(health.body.killSwitch.chains["421614"], true);
+        assert.equal(health.body.killSwitch.chains["84532"], true);
+
+        const pausedRescue = await req(url, "/v1/rescues", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            order: { user: "0x1111111111111111111111111111111111111111", chainId: 421614, nonce: "1" },
+          }),
+        });
+        assert.equal(pausedRescue.status, 503);
+        assert.equal(pausedRescue.body.error, "relayer_paused");
+        assert.equal(rescueCalls(), 0);
+
+        // Mainnet chain IDs refused on both admin and rescue routes
+        const pauseMainnet = await req(url, "/v1/admin/pause", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-admin-secret": "s3cret" },
+          body: JSON.stringify({ chainId: 8453 }),
+        });
+        assert.equal(pauseMainnet.status, 400);
+        assert.equal(pauseMainnet.body.error, "wrong_chain");
+
+        const rescueMainnet = await req(url, "/v1/rescues", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            order: { user: "0x1111111111111111111111111111111111111111", chainId: 1, nonce: "1" },
+          }),
+        });
+        assert.equal(rescueMainnet.status, 400);
+        assert.equal(rescueMainnet.body.error, "wrong_chain");
+
+        // Unpause Arb Sepolia
+        const unpauseArb = await req(url, "/v1/admin/unpause", {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer s3cret" },
+          body: JSON.stringify({ chainId: 421614 }),
+        });
+        assert.equal(unpauseArb.status, 200);
+        assert.equal(unpauseArb.body.chainPaused, false);
+      },
+    );
+  });
+});
