@@ -17,7 +17,7 @@ import {
   PERMIT_NONCE_STATUS,
   checkPermitNonceConsumed,
   createIdempotencyStore,
-  reconcileRescueIntent,
+  withRescueIntentClaim,
 } from "./idempotencyStore.mjs";
 import {
   createKillSwitch,
@@ -387,39 +387,42 @@ async function submitRescue(body) {
       nonce: order.nonce,
     };
 
-    const reconciled = await reconcileRescueIntent({
-      store: idempotencyStore,
-      intent,
-      orderDigest: call.txInputHash,
-      getReceipt: (hash) =>
-        publicClient.getTransactionReceipt({ hash: /** @type {`0x${string}`} */ (hash) }),
-      isReceiptNotFound,
-      receiptSucceeded,
-      checkPermitNonce: permitNonceConsumed,
-      timeoutMs: RPC_TIMEOUT_MS,
-    });
-    if (reconciled.action === "return_confirmed") {
-      markIdempotentConsumed(order.user, order.nonce);
-      return { ok: true, txHash: reconciled.txHash, stubRpc: false, attempts: 0, idempotent: true };
-    }
+    return await withRescueIntentClaim(
+      {
+        store: idempotencyStore,
+        intent,
+        orderDigest: call.txInputHash,
+        getReceipt: (hash) =>
+          publicClient.getTransactionReceipt({ hash: /** @type {`0x${string}`} */ (hash) }),
+        isReceiptNotFound,
+        receiptSucceeded,
+        checkPermitNonce: permitNonceConsumed,
+        timeoutMs: RPC_TIMEOUT_MS,
+      },
+      async (reconciled) => {
+        if (reconciled.action === "return_confirmed") {
+          markIdempotentConsumed(order.user, order.nonce);
+          return { ok: true, txHash: reconciled.txHash, stubRpc: false, attempts: 0, idempotent: true };
+        }
 
-    try {
-      await simulateRescue(args);
-    } catch (err) {
-      logSimulationFailure(err);
-      throw simulationFailure(err);
-    }
-    const sentBlock = await readSentBlock();
-    // Write-ahead durable pending record BEFORE signing or broadcasting.
-    await idempotencyStore.recordPending(intent, {
-      orderDigest: call.txInputHash,
-      sentBlock,
-    });
+        try {
+          await simulateRescue(args);
+        } catch (err) {
+          logSimulationFailure(err);
+          throw simulationFailure(err);
+        }
+        const sentBlock = await readSentBlock();
+        // Write-ahead durable pending record BEFORE signing or broadcasting.
+        await idempotencyStore.recordPending(intent, {
+          orderDigest: call.txInputHash,
+          sentBlock,
+          allowExistingPending: Boolean(reconciled.allowExistingPending),
+        });
 
-    const signedForRequest = [];
-    let signed = null;
-    let verifiedInclusion = false;
-    const txHash = await withBroadcastRetry(
+        const signedForRequest = [];
+        let signed = null;
+        let verifiedInclusion = false;
+        const txHash = await withBroadcastRetry(
       async (attempt) => {
         attempts = attempt;
         if (!signed) {
@@ -518,7 +521,9 @@ async function submitRescue(body) {
     } catch {
       console.error("points_notify", "error");
     }
-    return { ok: true, txHash, stubRpc: false, attempts };
+        return { ok: true, txHash, stubRpc: false, attempts };
+      },
+    );
   } catch (err) {
     const raw = `${err && err.error ? err.error : ""} ${err && err.revert ? err.revert : ""} ${err && err.shortMessage ? err.shortMessage : ""} ${err && err.message ? err.message : ""}`;
     if (/used[_ ]?nonce/i.test(raw)) {

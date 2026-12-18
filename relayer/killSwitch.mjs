@@ -91,18 +91,67 @@ export function createKillSwitch(opts = {}) {
     ? opts.supportedChains.map(Number)
     : [...SUPPORTED_TESTNET_CHAINS];
   const filePath = opts.filePath || (opts.dataDir ? join(opts.dataDir, "kill-switch.json") : null);
+  const markerPath = filePath ? `${filePath}.initialized` : null;
   const now = opts.now || Date.now;
 
   let globalPaused = Boolean(opts.initial);
   let corrupt = false;
+  let missingState = false;
   /** @type {Map<number, boolean>} */
   const chainPaused = new Map();
   for (const id of supportedChains) {
     chainPaused.set(id, Boolean(opts.initialChains && opts.initialChains[id]));
   }
 
+  function persist() {
+    if (!filePath) return;
+    const chainsObj = {};
+    for (const id of supportedChains) {
+      chainsObj[String(id)] = Boolean(chainPaused.get(id));
+    }
+    atomicWriteJsonSync(filePath, {
+      version: STATE_VERSION,
+      global: globalPaused,
+      chains: chainsObj,
+      updatedAt: now(),
+    });
+  }
+
+  function ensureMarkerSync() {
+    if (!markerPath || existsSync(markerPath)) return;
+    atomicWriteJsonSync(markerPath, {
+      version: STATE_VERSION,
+      initializedAt: now(),
+    });
+  }
+
+  function failClosed(reason) {
+    globalPaused = true;
+    corrupt = true;
+    if (reason === "missing") missingState = true;
+    for (const id of supportedChains) {
+      chainPaused.set(id, true);
+    }
+  }
+
   function loadPersisted() {
-    if (!filePath || !existsSync(filePath)) return;
+    if (!filePath) return;
+    const hasState = existsSync(filePath);
+    const hasMarker = markerPath ? existsSync(markerPath) : false;
+
+    if (!hasState && hasMarker) {
+      // Fail closed: initialized marker exists, but kill-switch state file is missing (ENOENT).
+      failClosed("missing");
+      return;
+    }
+
+    if (!hasState && !hasMarker) {
+      // Clean first boot: persist initial state and write initialized marker.
+      persist();
+      ensureMarkerSync();
+      return;
+    }
+
     try {
       const parsed = JSON.parse(readFileSync(filePath, "utf8"));
       if (
@@ -123,31 +172,14 @@ export function createKillSwitch(opts = {}) {
         const envChain = Boolean(opts.initialChains && opts.initialChains[id]);
         chainPaused.set(id, envChain || Boolean(persistedChain));
       }
+      ensureMarkerSync();
     } catch {
       // Fail closed on corrupt or unreadable persisted kill-switch state.
-      globalPaused = true;
-      corrupt = true;
-      for (const id of supportedChains) {
-        chainPaused.set(id, true);
-      }
+      failClosed("corrupt");
     }
   }
 
   loadPersisted();
-
-  function persist() {
-    if (!filePath) return;
-    const chainsObj = {};
-    for (const id of supportedChains) {
-      chainsObj[String(id)] = Boolean(chainPaused.get(id));
-    }
-    atomicWriteJsonSync(filePath, {
-      version: STATE_VERSION,
-      global: globalPaused,
-      chains: chainsObj,
-      updatedAt: now(),
-    });
-  }
 
   function assertSupportedChain(chainId) {
     const id = Number(chainId);
@@ -174,13 +206,18 @@ export function createKillSwitch(opts = {}) {
     const next = Boolean(value);
     if (chainId === undefined || chainId === null || chainId === "") {
       globalPaused = next;
-      if (!next) corrupt = false;
+      if (!next) {
+        corrupt = false;
+        missingState = false;
+      }
       persist();
+      ensureMarkerSync();
       return globalPaused;
     }
     const id = assertSupportedChain(chainId);
     chainPaused.set(id, next);
     persist();
+    ensureMarkerSync();
     return Boolean(chainPaused.get(id));
   }
 
@@ -202,11 +239,13 @@ export function createKillSwitch(opts = {}) {
       global: globalPaused,
       chains,
       corrupt,
+      missingState,
     };
   }
 
   return {
     filePath,
+    markerPath,
     supportedChains: [...supportedChains],
     isPaused,
     pause,

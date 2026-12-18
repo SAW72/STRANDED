@@ -158,3 +158,57 @@ describe("relayer HTTP per-chain kill switch", () => {
     );
   });
 });
+
+describe("cross-testnet per-chain pause regression", () => {
+  it("rejects other testnet chainId with 400 wrong_chain (paused or unpaused) and blocks paused process chainId with 503 without RPC simulation", async () => {
+    await withServer(
+      { adminSecret: "s3cret", chainId: 421614, killSwitch: createKillSwitch({ initial: false }) },
+      async ({ url, rescueCalls }) => {
+        // Unpaused process (421614): request carrying Base Sepolia (84532) => 400 wrong_chain, 0 RPC calls
+        const wrongUnpaused = await req(url, "/v1/rescues", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            order: { user: "0x1111111111111111111111111111111111111111", chainId: 84532, nonce: "1" },
+          }),
+        });
+        assert.equal(wrongUnpaused.status, 400);
+        assert.equal(wrongUnpaused.body.error, "wrong_chain");
+        assert.equal(rescueCalls(), 0);
+
+        // Pause process chain (421614) while leaving 84532 unpaused
+        const pauseArb = await req(url, "/v1/admin/pause", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-admin-secret": "s3cret" },
+          body: JSON.stringify({ chainId: 421614 }),
+        });
+        assert.equal(pauseArb.status, 200);
+        assert.equal(pauseArb.body.chainPaused, true);
+
+        // Request carrying Base Sepolia (84532) CANNOT bypass paused 421614 => 400 wrong_chain, 0 RPC calls
+        const wrongPaused = await req(url, "/v1/rescues", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            order: { user: "0x1111111111111111111111111111111111111111", chainId: 84532, nonce: "2" },
+          }),
+        });
+        assert.equal(wrongPaused.status, 400);
+        assert.equal(wrongPaused.body.error, "wrong_chain");
+        assert.equal(rescueCalls(), 0);
+
+        // Matching process chain (421614) is blocked with 503 relayer_paused, 0 RPC calls
+        const pausedArb = await req(url, "/v1/rescues", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            order: { user: "0x1111111111111111111111111111111111111111", chainId: 421614, nonce: "3" },
+          }),
+        });
+        assert.equal(pausedArb.status, 503);
+        assert.equal(pausedArb.body.error, "relayer_paused");
+        assert.equal(rescueCalls(), 0);
+      },
+    );
+  });
+});

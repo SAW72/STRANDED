@@ -101,7 +101,8 @@ export async function checkPermitNonceConsumed(opts) {
 
 /**
  * Durable three-state idempotency store (confirmed | pending | absent) with
- * write-ahead atomic file persistence across restarts.
+ * write-ahead atomic file persistence, initialized-marker fail-closed detection,
+ * and serialized in-flight claims to prevent concurrent same-intent races.
  *
  * @param {object} [opts]
  * @param {string} [opts.dataDir]
@@ -110,16 +111,73 @@ export async function checkPermitNonceConsumed(opts) {
  */
 export function createIdempotencyStore(opts = {}) {
   const filePath = opts.filePath || join(opts.dataDir || "./data", "idempotency.json");
+  const markerPath = `${filePath}.initialized`;
   const now = opts.now || Date.now;
   /** @type {Map<string, object>} */
   const records = new Map();
+  /** @type {Map<string, { orderDigest: string | null, claimId: string, startedAt: number }>} */
+  const inFlight = new Map();
+  let failedClosed = false;
+  let failureReason = "";
   let queue = Promise.resolve();
 
+  function persistSync() {
+    const obj = {};
+    for (const [k, v] of records.entries()) {
+      obj[k] = v;
+    }
+    atomicWriteJsonSync(filePath, {
+      version: STORE_VERSION,
+      updatedAt: now(),
+      records: obj,
+    });
+  }
+
+  function ensureMarkerSync() {
+    if (existsSync(markerPath)) return;
+    atomicWriteJsonSync(markerPath, {
+      version: STORE_VERSION,
+      initializedAt: now(),
+    });
+  }
+
+  function assertUsable() {
+    if (failedClosed) {
+      throw fail(
+        503,
+        "rescue_pending",
+        "Idempotency state is unavailable; refusing rescue to prevent duplicate broadcast.",
+      );
+    }
+  }
+
   function loadSync() {
-    if (!existsSync(filePath)) return;
+    const hasState = existsSync(filePath);
+    const hasMarker = existsSync(markerPath);
+
+    if (!hasState && hasMarker) {
+      // Fail closed: initialized marker exists, but state file is missing (ENOENT).
+      failedClosed = true;
+      failureReason = "missing_state_file";
+      return;
+    }
+
+    if (!hasState && !hasMarker) {
+      // Clean first boot: create initial empty state file and initialized marker.
+      persistSync();
+      ensureMarkerSync();
+      return;
+    }
+
     const raw = readFileSync(filePath, "utf8");
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || parsed.version !== STORE_VERSION || typeof parsed.records !== "object" || Array.isArray(parsed.records)) {
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      parsed.version !== STORE_VERSION ||
+      typeof parsed.records !== "object" ||
+      Array.isArray(parsed.records)
+    ) {
       throw new Error("corrupt idempotency store");
     }
     for (const [k, v] of Object.entries(parsed.records)) {
@@ -141,22 +199,11 @@ export function createIdempotencyStore(opts = {}) {
         updatedAt: Number(v.updatedAt || 0),
       });
     }
+    ensureMarkerSync();
   }
 
-  // Fail closed on startup if persisted file is corrupt.
+  // Fail closed on startup if persisted file is corrupt or missing after init.
   loadSync();
-
-  function persistSync() {
-    const obj = {};
-    for (const [k, v] of records.entries()) {
-      obj[k] = v;
-    }
-    atomicWriteJsonSync(filePath, {
-      version: STORE_VERSION,
-      updatedAt: now(),
-      records: obj,
-    });
-  }
 
   function serialized(fn) {
     const run = queue.then(fn, fn);
@@ -167,17 +214,74 @@ export function createIdempotencyStore(opts = {}) {
     return run;
   }
 
+  function isFailedClosed() {
+    return failedClosed;
+  }
+
+  function getFailureReason() {
+    return failureReason;
+  }
+
   function get(intent) {
+    assertUsable();
     const key = intentKey(intent);
     return cloneRecord(records.get(key));
   }
 
   /**
+   * Atomically claim an intent inside the serialized queue BEFORE any RPC call.
+   * Rejects concurrent same-intent callers with 503 rescue_pending (or 409 idempotency_conflict
+   * if a different orderDigest is presented for the same key).
+   */
+  function acquireInFlight(intent, meta = {}) {
+    return serialized(() => {
+      assertUsable();
+      const key = intentKey(intent);
+      const digest = normalizeDigest(meta.orderDigest);
+
+      const active = inFlight.get(key);
+      if (active) {
+        if (active.orderDigest && digest && active.orderDigest !== digest) {
+          throw fail(409, "idempotency_conflict", "This rescue nonce was already used for a different order.");
+        }
+        throw fail(503, "rescue_pending", "A rescue for this nonce is already in flight. Please try again shortly.");
+      }
+
+      const existing = records.get(key);
+      if (existing && existing.orderDigest && digest && existing.orderDigest !== digest) {
+        throw fail(409, "idempotency_conflict", "This rescue nonce was already used for a different order.");
+      }
+
+      const claimId = randomBytes(8).toString("hex");
+      inFlight.set(key, { orderDigest: digest, claimId, startedAt: now() });
+      return {
+        key,
+        claimId,
+        existing: cloneRecord(existing),
+        release: () => releaseInFlight(intent, claimId),
+      };
+    });
+  }
+
+  function releaseInFlight(intent, claimId) {
+    return serialized(() => {
+      const key = intentKey(intent);
+      const active = inFlight.get(key);
+      if (active && active.claimId === claimId) {
+        inFlight.delete(key);
+      }
+    });
+  }
+
+  /**
    * Write-ahead persistence BEFORE signing/broadcasting.
    * Transitions absent -> pending; never downgrades confirmed -> pending.
+   * Rejects existing pending records unless allowExistingPending is explicitly set
+   * (used only after reconcile confirms no signed hash exists from a prior crash).
    */
   function recordPending(intent, meta = {}) {
     return serialized(() => {
+      assertUsable();
       const key = intentKey(intent);
       const digest = normalizeDigest(meta.orderDigest);
       const existing = records.get(key);
@@ -187,6 +291,9 @@ export function createIdempotencyStore(opts = {}) {
         }
         if (existing.state === IDEMPOTENCY_STATE.CONFIRMED) {
           return cloneRecord(existing);
+        }
+        if (!meta.allowExistingPending) {
+          throw fail(503, "rescue_pending", "A rescue for this nonce is already pending confirmation. Please try again shortly.");
         }
         const hashes = new Set(existing.signedHashes);
         if (meta.txHash) hashes.add(String(meta.txHash));
@@ -232,6 +339,7 @@ export function createIdempotencyStore(opts = {}) {
    */
   function recordSignedHash(intent, txHash) {
     return serialized(() => {
+      assertUsable();
       const key = intentKey(intent);
       const existing = records.get(key);
       if (!existing) {
@@ -256,6 +364,7 @@ export function createIdempotencyStore(opts = {}) {
    */
   function recordConfirmed(intent, meta = {}) {
     return serialized(() => {
+      assertUsable();
       const key = intentKey(intent);
       const digest = normalizeDigest(meta.orderDigest);
       const existing = records.get(key);
@@ -301,7 +410,12 @@ export function createIdempotencyStore(opts = {}) {
 
   return {
     filePath,
+    markerPath,
+    isFailedClosed,
+    getFailureReason,
     get,
+    acquireInFlight,
+    releaseInFlight,
     recordPending,
     recordSignedHash,
     recordConfirmed,
@@ -338,7 +452,7 @@ export async function reconcileRescueIntent(opts) {
   const digest = normalizeDigest(orderDigest);
 
   if (existing.state === IDEMPOTENCY_STATE.ABSENT) {
-    return { action: "proceed", record: existing };
+    return { action: "proceed", record: existing, allowExistingPending: false };
   }
 
   if (existing.orderDigest && digest && existing.orderDigest !== digest) {
@@ -392,5 +506,34 @@ export async function reconcileRescueIntent(opts) {
   }
 
   // Write-ahead entry had no signed hash (process stopped before sign). Safe to proceed.
-  return { action: "proceed", record: existing };
+  return { action: "proceed", record: existing, allowExistingPending: true };
+}
+
+/**
+ * Execute a rescue flow while holding an atomic in-flight claim from BEFORE
+ * any RPC call through completion. Pre-broadcast errors release the in-flight
+ * claim without leaving a pending record; once broadcast starts, durable pending
+ * state remains on disk until reconciled.
+ *
+ * @template T
+ * @param {object} opts
+ * @param {ReturnType<typeof createIdempotencyStore>} opts.store
+ * @param {{ chainId: number | bigint, user: string, nonce: bigint }} opts.intent
+ * @param {string} [opts.orderDigest]
+ * @param {(hash: string) => Promise<object>} opts.getReceipt
+ * @param {(err: unknown) => boolean} opts.isReceiptNotFound
+ * @param {(receipt: object) => boolean} opts.receiptSucceeded
+ * @param {(user: string, nonce: bigint) => Promise<"confirmed" | "pending" | "absent">} opts.checkPermitNonce
+ * @param {number} [opts.timeoutMs]
+ * @param {(reconciled: { action: "proceed" | "return_confirmed", txHash?: string, allowExistingPending?: boolean }) => Promise<T>} fn
+ * @returns {Promise<T>}
+ */
+export async function withRescueIntentClaim(opts, fn) {
+  const claim = await opts.store.acquireInFlight(opts.intent, { orderDigest: opts.orderDigest });
+  try {
+    const reconciled = await reconcileRescueIntent(opts);
+    return await fn(reconciled);
+  } finally {
+    await claim.release();
+  }
 }

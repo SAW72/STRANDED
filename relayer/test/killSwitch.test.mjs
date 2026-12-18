@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -95,6 +95,25 @@ describe("kill switch", () => {
       const ks4 = createKillSwitch({ dataDir: dir, initial: false });
       assert.equal(ks4.isPaused(), false);
       assert.equal(ks4.isPaused(ARB_SEPOLIA_CHAIN_ID), false);
+    });
+  });
+
+  it("fails closed when initialized marker exists but kill-switch state file is missing", () => {
+    withTempDir((dir) => {
+      const ks1 = createKillSwitch({ dataDir: dir, initial: false });
+      assert.equal(ks1.isPaused(), false);
+      assert.equal(existsSync(ks1.filePath), true);
+      assert.equal(existsSync(ks1.markerPath), true);
+
+      // Delete state file while initialized marker remains
+      unlinkSync(ks1.filePath);
+
+      const ks2 = createKillSwitch({ dataDir: dir, initial: false });
+      assert.equal(ks2.isPaused(), true);
+      assert.equal(ks2.isPaused(ARB_SEPOLIA_CHAIN_ID), true);
+      assert.equal(ks2.isPaused(BASE_SEPOLIA_CHAIN_ID), true);
+      assert.equal(ks2.status().corrupt, true);
+      assert.equal(ks2.status().missingState, true);
     });
   });
 

@@ -2,7 +2,7 @@ import http from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { clientIp } from "./clientIp.mjs";
 import { ARB_SEPOLIA_ONLY, INVALID_JSON_MESSAGE, RELAYER_PAUSED_MESSAGE, fail, toPublicError } from "./httpError.mjs";
-import { RELAYER_PAUSED, isSupportedTestnetChain } from "./killSwitch.mjs";
+import { RELAYER_PAUSED } from "./killSwitch.mjs";
 import { parseQuoteBody, parseRescueUser } from "./quoteRequest.mjs";
 import { errorFromLimit } from "./rescueLimit.mjs";
 
@@ -222,7 +222,10 @@ export function createRelayerApp(deps) {
         try {
           const body = await readBody(req);
           const parsed = parseQuoteBody(body, { defaultChainId });
-          if (refuseIfPaused(res, req, parsed.chainId)) return;
+          if (parsed.chainId !== defaultChainId) {
+            throw fail(400, "wrong_chain", ARB_SEPOLIA_ONLY);
+          }
+          if (refuseIfPaused(res, req, defaultChainId)) return;
           if (limiter) {
             const decision = await limiter.check(parsed.user, requestIp(req, trustedProxyHops));
             const limited = errorFromLimit(decision);
@@ -244,11 +247,13 @@ export function createRelayerApp(deps) {
           const rawOrderChainId = body.order && body.order.chainId;
           const hasOrderChainId =
             rawOrderChainId !== undefined && rawOrderChainId !== null && String(rawOrderChainId).trim() !== "";
-          const reqChainId = hasOrderChainId ? Number(rawOrderChainId) : defaultChainId;
-          if (hasOrderChainId && !isSupportedTestnetChain(reqChainId)) {
-            throw fail(400, "wrong_chain", ARB_SEPOLIA_ONLY);
+          if (hasOrderChainId) {
+            const orderChainId = Number(rawOrderChainId);
+            if (!Number.isInteger(orderChainId) || orderChainId !== defaultChainId) {
+              throw fail(400, "wrong_chain", ARB_SEPOLIA_ONLY);
+            }
           }
-          if (refuseIfPaused(res, req, reqChainId)) return;
+          if (refuseIfPaused(res, req, defaultChainId)) return;
           if (limiter) {
             gate = await limiter.begin(user, requestIp(req, trustedProxyHops));
             if (!gate.ok) throw errorFromLimit(gate.decision);
