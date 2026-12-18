@@ -61,7 +61,6 @@ export async function withRpcTimeout(promiseOrFn, timeoutMs = DEFAULT_RPC_TIMEOU
     timer = setTimeout(() => {
       reject(new RpcTimeoutError(label, ms));
     }, ms);
-    if (typeof timer.unref === "function") timer.unref();
   });
   try {
     const work = typeof promiseOrFn === "function" ? Promise.resolve().then(promiseOrFn) : Promise.resolve(promiseOrFn);
