@@ -30,7 +30,9 @@ contract SdemoFaucet {
     error FaucetEmpty();
     error DripCooldown(uint256 readyAt);
 
-    constructor(address token_) {
+    constructor(
+        address token_
+    ) {
         if (block.chainid != ARB_SEPOLIA_CHAIN_ID) revert WrongChain(block.chainid);
         if (token_ != LIVE_SDEMO) revert WrongToken(token_);
         token = IERC20(token_);

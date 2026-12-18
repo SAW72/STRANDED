@@ -30,7 +30,7 @@ contract InspectGasRescueSwap is Script {
     address internal constant LIVE_BASE_ROUTER = 0x94cC0AaC535CCDB3C01d6787D6413C739ae12bc4;
     bytes4 internal constant PERMIT2_IMMUTABLE_SELECTOR = 0xe8d9f070;
     /// @dev Spencer / Chain Ops target before a live `rescueWithPermit` submit.
-    uint256 internal constant HOT_WALLET_MIN_WEI = 0.10 ether;
+    uint256 internal constant HOT_WALLET_MIN_WEI = 0.1 ether;
     string internal constant JUDGE_PATH_FIXTURE = "fixture-demo-no-top-up";
     string internal constant JUDGE_PATH_LIVE = "live-submit-ok-if-user-funded";
     string internal constant JUDGE_NOTE_UNDERFUNDED =
@@ -99,7 +99,9 @@ contract InspectGasRescueSwap is Script {
         }
 
         if (LIVE_RELAYER.balance < HOT_WALLET_MIN_WEI) {
-            console2.log("JUDGE: hot wallet underfunded. Use fixture/demo without top-up. Do not remake the demo video.");
+            console2.log(
+                "JUDGE: hot wallet underfunded. Use fixture/demo without top-up. Do not remake the demo video."
+            );
         }
     }
 

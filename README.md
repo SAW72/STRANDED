@@ -4,9 +4,9 @@ Stranded
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE). Copyright (c) 2026 Steward of the King LLC.
+MIT - see [`LICENSE`](LICENSE). Copyright (c) 2026 Steward of the King LLC.
 
-**Product:** `GasRescueSwap` — stranded token → swap a slice for native gas → same-chain move-out of the remainder.
+**Product:** `GasRescueSwap` - stranded token → swap a slice for native gas → same-chain move-out of the remainder.
 
 **Harness:** `GasRescue.sol` is an in-token fee skim kept for regression. It is **not** the product.
 
@@ -14,7 +14,7 @@ Testnet only: **Base Sepolia (84532)** and **Arb Sepolia (421614)**. No mainnet 
 
 Current operator snapshot: [SECURITY.md](SECURITY.md). The 2026-09-02 write-up is [docs/AUDIT-FINDINGS.md](docs/AUDIT-FINDINGS.md) (Finding 1 there is stale). See [docs/AUDITOR.md](docs/AUDITOR.md). Issues: [#3](https://github.com/SAW72/gas-rescue/issues/3), [#4](https://github.com/SAW72/gas-rescue/issues/4).
 
-HackQuest / Arbitrum Open House — **Arb Sepolia first** (`421614`; Base secondary). [docs/BUILDATHON_PROGRESS.md](docs/BUILDATHON_PROGRESS.md) Day-5 + [issue #24](https://github.com/SAW72/STRANDED/issues/24). Day-1 Lens, Day-2 demo path, Day-3 fail-closed readiness, Day-4 Arb KNOW snapshot, Day-5 judge path. As of 2026-10-01 the hot wallet is above the 0.10 ETH floor, so `HackQuestStatus` recommends `live-submit-ok-if-user-funded`. Do not remake the video. Judged product stays `GasRescueSwap`. `StrandedRegistry` is merged and is **not** the deliverable. Live QA: [docs/QA_ARB_SEPOLIA_RESCUE.md](docs/QA_ARB_SEPOLIA_RESCUE.md).
+HackQuest / Arbitrum Open House - **Arb Sepolia first** (`421614`; Base secondary). [docs/BUILDATHON_PROGRESS.md](docs/BUILDATHON_PROGRESS.md) Day-5 + [issue #24](https://github.com/SAW72/STRANDED/issues/24). Day-1 Lens, Day-2 demo path, Day-3 fail-closed readiness, Day-4 Arb KNOW snapshot, Day-5 judge path. As of 2026-10-01 the hot wallet is above the 0.10 ETH floor, so `HackQuestStatus` recommends `live-submit-ok-if-user-funded`. Do not remake the video. Judged product stays `GasRescueSwap`. `StrandedRegistry` is merged and is **not** the deliverable. Live QA: [docs/QA_ARB_SEPOLIA_RESCUE.md](docs/QA_ARB_SEPOLIA_RESCUE.md).
 
 ## Product: `GasRescueSwap`
 
@@ -49,10 +49,10 @@ Native recipient field is **`nativeTo`** (not `safeRecipient`).
 
 Modifiers: `nonReentrant`, `whenNotPaused`, `onlyRelayer`.
 
-1. View-only checks — **no nonce write**: testnet + `order.chainId == block.chainid`; nonzero addresses; `amountSwap + feeAmount <= amountIn`; `minAmountOut > 0`; deadline; token + router allowlists; unused nonce; `keccak256(swapData) == pathHash`.
+1. View-only checks - **no nonce write**: testnet + `order.chainId == block.chainid`; nonzero addresses; `amountSwap + feeAmount <= amountIn`; `minAmountOut > 0`; deadline; token + router allowlists; unused nonce; `keccak256(swapData) == pathHash`.
 2. Recover EIP-712 signer; require `== order.user`.
-3. `balanceOf(user) >= amountIn` else `Underfunded` — **still no nonce write**.
-4. Gasless-auth gate (`eip2612Tokens` or enabled Permit2) else `NoGaslessAuth` — **still no nonce write**.
+3. `balanceOf(user) >= amountIn` else `Underfunded` - **still no nonce write**.
+4. Gasless-auth gate (`eip2612Tokens` or enabled Permit2) else `NoGaslessAuth` - **still no nonce write**.
 5. `usedNonces[user][nonce] = true`.
 6. Permit / Permit2 pull; user `balanceOf` drop and contract `tokenIn` delta must equal `amountIn` (`FoTOrBalanceMismatch`).
 7. Appendix A: fee → `feeTo`; remainder ERC-20 → `to` (before swap); router must consume exactly `amountSwap`; this job's native delta → `nativeTo` ≥ `minAmountOut`; contract `tokenIn` / WETH / ETH == 0.
@@ -187,9 +187,9 @@ relayer/                           # Arb Sepolia POST /v1/quotes (Render)
 
 **Arb Sepolia is the judged / HackQuest chain.** Base Sepolia is documented and secondary.
 
-**Relayer (Arb Sepolia):** https://stranded-relayer-arb.onrender.com — **KNOW** healthy 2026-09-17 (`ok`, `live`, `stubRpc=false`, chainId `421614`). Hot wallet `0x8240124dc78a27c80354Ca813Df12aa2888A9AF6` holds **0.214961419621579600 ETH** (`cast balance`, 2026-10-01), above the **~0.10 ETH** live-submit floor. A later read on 2026-10-24 was 0.2149566242387796 ETH (214956624238779600 wei). `HackQuestStatus` recommends `live-submit-ok-if-user-funded`. A live submit still uses Spencer's keys. The 2026-09-17 reading was ~0.015 ETH. Runtime `RELAYER_PRIVATE_KEY` only (never disk).
+**Relayer (Arb Sepolia):** https://stranded-relayer-arb.onrender.com - **KNOW** healthy 2026-09-17 (`ok`, `live`, `stubRpc=false`, chainId `421614`). Hot wallet `0x8240124dc78a27c80354Ca813Df12aa2888A9AF6` holds **0.214961419621579600 ETH** (`cast balance`, 2026-10-01), above the **~0.10 ETH** live-submit floor. A later read on 2026-10-24 was 0.2149566242387796 ETH (214956624238779600 wei). `HackQuestStatus` recommends `live-submit-ok-if-user-funded`. A live submit still uses Spencer's keys. The 2026-09-17 reading was ~0.015 ETH. Runtime `RELAYER_PRIVATE_KEY` only (never disk).
 
-**Fee posture (issue #24, Tokenomics MATCH):** keep current Relayer numbers. Service fee is **1% of the tokens being rescued** (`feeAmount = amountIn / 100`). About **20%** is swapped into ETH so the user has gas after (`amountSwap = amountIn / 5` — gas top-up, not a fee). The rest goes to the signed wallet. If the swap would slip more than **1%** (100 bps), the job cancels and nothing moves. USD floor/cap/skip is **deferred** until real USD quotes exist — not a live Relayer bug; do not invent Sepolia prices. Relayer Backend owns any future rewrite. Do not change Relayer fee math from this repo’s Builder lane.
+**Fee posture (issue #24, Tokenomics MATCH):** keep current Relayer numbers. Service fee is **1% of the tokens being rescued** (`feeAmount = amountIn / 100`). About **20%** is swapped into ETH so the user has gas after (`amountSwap = amountIn / 5` - gas top-up, not a fee). The rest goes to the signed wallet. If the swap would slip more than **1%** (100 bps), the job cancels and nothing moves. USD floor/cap/skip is **deferred** until real USD quotes exist - not a live Relayer bug; do not invent Sepolia prices. Relayer Backend owns any future rewrite. Do not change Relayer fee math from this repo’s Builder lane.
 
 | Chain | GasRescueSwap (judged) | Mock / notes |
 | --- | --- | --- |
@@ -198,13 +198,13 @@ relayer/                           # Arb Sepolia POST /v1/quotes (Render)
 
 On 2026-10-24 the Arb locked router `0xFE22f32eF7a8f64B6c9E1CCAe31817B54184f7fc` held 0.0194 ETH (19400000000000000 wei) and `maxPayout` was 0.0001 ETH. The live wallet uses tDEMO `0x0EAfC1151CfbAFBFDa307C7C8F40Ae2dF5dAaBD7` (faucet `0x88DFCa8f07325595300f7ABe1E7d8E70EA7Ae4Df`). SDEMO in the table stays allowlisted. The 0.0195 ETH figure in the table is the 2026-10-01 reading. On Base, open router `0x48aB70F0eeb92082100EFA49189654663F48f285` is not allowlisted as of block 49731972. It was cleared at block 49695287 in tx `0xb173f76bb7f18a1db4c83f0bc656ae5f1e206d20580c17f709216e1b3869ae85`. It still holds 0.0001 ETH. B4 does not include that router. B4 delisted both gMOCK and SwapRouter02 `0x94cC0AaC535CCDB3C01d6787D6413C739ae12bc4` (blocks 49778731 and 49779077).
 
-`GasRescueLens` is **not on-chain** (KNOW). Day-5 `HackQuestStatus` still works without that deploy — it constructs Lens in-script (`lensEphemeral=true`, no broadcast) and prints `hotWalletUnderfunded`, `liveSubmitBlocked`, `recommendedJudgePath`, `judgeNote`, `feePostureNote`, and `liveVsTip`. With the 2026-10-01 hot-wallet balance above 0.10 ETH, the recommended judge path is **`live-submit-ok-if-user-funded`**. Do not list `StrandedRegistry` here (merged Phase-2 scaffold; not judged).
+`GasRescueLens` is **not on-chain** (KNOW). Day-5 `HackQuestStatus` still works without that deploy - it constructs Lens in-script (`lensEphemeral=true`, no broadcast) and prints `hotWalletUnderfunded`, `liveSubmitBlocked`, `recommendedJudgePath`, `judgeNote`, `feePostureNote`, and `liveVsTip`. With the 2026-10-01 hot-wallet balance above 0.10 ETH, the recommended judge path is **`live-submit-ok-if-user-funded`**. Do not list `StrandedRegistry` here (merged Phase-2 scaffold; not judged).
 
 Arb demo path (live Relayer + `ArbSepoliaDemoPath`): `pathHash = keccak256(swapExact(tokenIn, amountSwap, nativeTo))` for the live Arb token tDEMO `0x0EAfC1151CfbAFBFDa307C7C8F40Ae2dF5dAaBD7`. The relayer hashes the quote `tokenIn`. `liveDemoToken()` returns that tDEMO address. Wallet fixtures keep placeholder `0xbbb…` and must not be submitted. See [docs/BUILDATHON_PROGRESS.md](docs/BUILDATHON_PROGRESS.md) Day-5. Live QA: [docs/QA_ARB_SEPOLIA_RESCUE.md](docs/QA_ARB_SEPOLIA_RESCUE.md).
 
 **Demo router.** On 2026-10-01 the owner migrated the Arb Sepolia demo router. Retired open router `0x680410c7f64e06EB7e80dc7B5c149f7855e225A8` (delisted Oct 1, 2026) was an unlocked `MockSwapRouter`: anyone could `setPayAmount` and then `swapExact` without tokens and take its ETH (0.0195 ETH inventory, 0.0001 ETH payout, read before the migration). The contract is still open (`owner()` is absent). **DO-NOT-FUND.** That inventory moved to `LockedDemoSwapRouter` `0xFE22f32eF7a8f64B6c9E1CCAe31817B54184f7fc`, which holds 0.0195 ETH, via one-shot migrator `0x8f838a6A29EA8E8b0C6E2baCBdaD8b0cA3c25231` (tx `0x9e1c8034cfd9697acfc5783e99926205a96a62efc15e078cea2400880203b9e6`). The migrator source was removed after the pull. The contract stays on chain. It accepts plain ETH transfers and has no withdraw; anything sent is unrecoverable. DO-NOT-FUND. `GasRescueSwap` `allowedRouters` is true for the locked router and false for the retired one. `src/LockedDemoSwapRouter.sol` only swaps for the rescue contract, pulls the tokens, pays proportionally, and caps the payout. Owner settings only. `script/DeployLockedDemoSwapRouter.s.sol` is keyless (`--account <keystore> --sender 0x30466A210961c0C2C13AF0A9d35dfC6E8858bA9D`). `run()` reads `DLDSR_*` env into a config; `deploy` does the work. On 421614 it always requires `DLDSR_FORCE_NEW_ROUTER=true` and an explicit `DLDSR_PRIOR_LOCKED_ROUTER` (no default) that is already allowlisted, never `0x6804…25A8`. `DLDSR_ALLOWLIST_ON_RESCUE=false` is overridden on that chain. `DLDSR_FUND_WEI=0` reverts while the prior still holds ETH: `withdrawEth` first, fund the new router, then set Render `ROUTER_ADDRESS` on `stranded-relayer-arb` and in `render.yaml`. After the run that prior is delisted and the new router is allowlisted. Agents must not pass `--broadcast`. The Relayer prefers `quote(amountSwap)` and falls back to `payAmount()` when a router has no `quote`. Repo `render.yaml` names the same locked router. The live Render `ROUTER_ADDRESS` on `stranded-relayer-arb` has been `0xFE22f32eF7a8f64B6c9E1CCAe31817B54184f7fc` since Oct 1, 2026, 1:27 PM ET (Relayer Backend deploy), and quotes return that router. Fee math is unchanged (1% fee, ~20% swap slice, 100 bps slip).
 
-Live Arb bytecode **lacks** tip `CANONICAL_PERMIT2()` and `rescueReceipt` — judged v1 `rescueWithPermit` is still OK. Redeploy is Spencer-only: [docs/REDEPLOY-GASRESCUESWAP.md](docs/REDEPLOY-GASRESCUESWAP.md). Permit2 stays **disabled** on both deploys. Owner `0x30466A210961c0C2C13AF0A9d35dfC6E8858bA9D`. Demo video: https://youtu.be/GzAfCQwoq88
+Live Arb bytecode **lacks** tip `CANONICAL_PERMIT2()` and `rescueReceipt` - judged v1 `rescueWithPermit` is still OK. Redeploy is Spencer-only: [docs/REDEPLOY-GASRESCUESWAP.md](docs/REDEPLOY-GASRESCUESWAP.md). Permit2 stays **disabled** on both deploys. Owner `0x30466A210961c0C2C13AF0A9d35dfC6E8858bA9D`. Demo video: https://youtu.be/GzAfCQwoq88
 
 The demo videos were recorded with an earlier test token that's now retired.
 
@@ -232,7 +232,7 @@ The contract creates 20 SDEMO in the constructor and has no `mint`. Supply stays
 
 ## Stranded TEST Demo (tDEMO)
 
-> **Stranded TEST Demo (tDEMO): testnet demo only. No monetary value.** The token name is "Stranded TEST Demo — No Value". It is not for sale and not a reward. It deploys only on Base Sepolia (84532) or Arbitrum Sepolia (421614). Nothing here is on mainnet. Arb Sepolia already has the A1 faucet, the A3 maxPayout of 0.0001 ETH, and the A2 tDEMO allowlist. Base B4 is on chain. Only B1 deploy, B2 router, B3 allowlist, and B5 funding are unbroadcast.
+> **Stranded TEST Demo (tDEMO): testnet demo only. No monetary value.** The token name is "Stranded TEST Demo - No Value". It is not for sale and not a reward. It deploys only on Base Sepolia (84532) or Arbitrum Sepolia (421614). Nothing here is on mainnet. Arb Sepolia already has the A1 faucet, the A3 maxPayout of 0.0001 ETH, and the A2 tDEMO allowlist. Base B4 is on chain. Only B1 deploy, B2 router, B3 allowlist, and B5 funding are unbroadcast.
 
 tDEMO has a fixed supply of 1e12 tokens, minted once to a no-owner faucet. The faucet drips 2 tDEMO per wallet per 24 hours and reverts `FaucetEmpty` when it cannot pay that amount. There is no `mint` and no owner. SDEMO above is unchanged.
 
@@ -247,12 +247,12 @@ Vite + React + wagmi/viem under [`wallet/`](wallet/). Testnets only: Base Sepoli
 1. Pick a testnet and connect an injected wallet (switch if the wallet is on the other network).
 2. Read the stranded EIP-2612 token balance on that testnet (never invented).
 3. Bind a quote: Relayer `POST /v1/quotes` when that chain’s Relayer URL is set; otherwise a labeled dry-mock fixture.
-4. Review every required Order field — at least `amountIn`, `amountSwap`, `feeAmount`, `feeTo`, `to`, `nativeTo`, `minAmountOut`.
+4. Review every required Order field - at least `amountIn`, `amountSwap`, `feeAmount`, `feeTo`, `to`, `nativeTo`, `minAmountOut`.
 5. Tap **Confirm details**. Only then: EIP-712 `Order` (domain `StewardGasRescue` / `1`, field `nativeTo` not `safeRecipient`) plus EIP-2612 permit.
 
 See [wallet/README.md](wallet/README.md). Copy `wallet/.env.example` to `wallet/.env`. Leave Relayer URL fields empty for fixtures. Live Arb Relayer origin (document-only; do not commit a filled `.env`): `https://stranded-relayer-arb.onrender.com`. Do not point Base at the Arb Relayer or at a dead/old VPS.
 
-## Tester / early access (draft, unpublished) — PENDING LAWYER REVIEW
+## Tester / early access (draft, unpublished) - PENDING LAWYER REVIEW
 
 **PENDING LAWYER REVIEW.** This section is a draft. Unpublished until Spencer approves. The tester page is not on the live site and is not linked from the wallet navigation.
 
@@ -299,7 +299,7 @@ Security Auditor items on `StrandedRegistry` (H-1, H-2, M-3, M-4, L-4) are fixed
 1. **Proof gate.** `claimFind(findKey, rescueNonce)` is not permissionless. The caller must be a `GasRescueSwap` allowlisted relayer, and `gasRescueSwap.rescueReceipt(holder, nonce)` must match this find's `token` + `amount` with `relayer == msg.sender`. `find.chainId` must equal `block.chainid`. Bounty is paid to that relayer; callers cannot pick a different rescuer.
 2. **Per-find locked bond.** `registerFind` locks `msg.value` in `findBond[findKey]` and `lockedBond[poster]`. `withdrawBond` can take only `posterBond - lockedBond`. Claim pays bounty + refund from that find only.
 3. **Bounty is native wei**, capped by the find bond (`bounty <= msg.value`). Not token units.
-4. **`receive()` credits** `posterBond[msg.sender]`. **`reclaimExpired`** returns an unclaimed expired find's bond to the poster.
+4. **`receive()` credits** `posterBond[msg.sender]`. **`reclaimExpired`** returns an unclaimed expired find's bond to the poster. `withdrawBond` and `reclaimExpired` both revert while the registry is paused, and both work again after `unpause()`.
 
 See [docs/STRANDED-REGISTRY.md](docs/STRANDED-REGISTRY.md). Residual follow-ups (not this change): allowlist timelock, MockERC20 permissionless mint, dispute window, same-tx rescue+claim.
 

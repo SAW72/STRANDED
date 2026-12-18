@@ -26,7 +26,7 @@ contract StrandedRegistryTest is Test {
     ///      than `FIND_AMOUNT / 10` so a token-unit cap would reject it.
     uint256 constant BOUNTY = 0.0004 ether;
     uint256 constant RESCUE_NONCE = 1;
-    uint256 constant FIND_AMOUNT = 1_000e6;
+    uint256 constant FIND_AMOUNT = 1000e6;
 
     function setUp() public {
         owner = makeAddr("owner");
@@ -184,7 +184,7 @@ contract StrandedRegistryTest is Test {
 
     function test_claimFind_bondIsPerFind_otherFindAndDepositSurvive() public {
         bytes32 keyA = _register(FIND_AMOUNT, BOUNTY);
-        bytes32 keyB = _register(2_000e6, 0);
+        bytes32 keyB = _register(2000e6, 0);
         uint256 extra = 0.005 ether;
         vm.prank(poster);
         registry.depositBond{value: extra}();
@@ -208,7 +208,7 @@ contract StrandedRegistryTest is Test {
         assertEq(registry.posterBond(poster), BOND + extra);
         assertEq(poster.balance, posterBefore + (BOND - BOUNTY));
 
-        mockSwap.recordRescue(holder, 2, address(token), 2_000e6, rescuer);
+        mockSwap.recordRescue(holder, 2, address(token), 2000e6, rescuer);
         vm.prank(rescuer);
         registry.claimFind(keyB, 2);
         assertTrue(registry.claimed(keyB));
@@ -236,7 +236,7 @@ contract StrandedRegistryTest is Test {
     function test_setFinderFeeBps_capsAtMax() public {
         vm.prank(owner);
         vm.expectRevert(StrandedRegistry.InvalidFind.selector);
-        registry.setFinderFeeBps(2_000); // > 10%
+        registry.setFinderFeeBps(2000); // > 10%
     }
 
     function test_pause_blocksRegistration() public {
@@ -244,11 +244,13 @@ contract StrandedRegistryTest is Test {
         registry.pause();
         vm.prank(poster);
         vm.expectRevert(Pausable.EnforcedPause.selector);
-        registry.registerFind{value: BOND}(holder, address(token), FIND_AMOUNT, 0, ARB_SEPOLIA, block.timestamp + 1 days);
+        registry.registerFind{value: BOND}(
+            holder, address(token), FIND_AMOUNT, 0, ARB_SEPOLIA, block.timestamp + 1 days
+        );
     }
 
-    /// @dev Deposits and new finds revert while paused. Unused-bond withdraw and
-    ///      expired reclaim still pay the poster.
+    /// @dev Deposits, new finds, unused-bond withdraw, and expired reclaim all
+    ///      revert while paused. Exits work again after `unpause()`.
     function test_pause_depositsRevert_exitsStayOpen() public {
         vm.prank(poster);
         registry.depositBond{value: BOND}();
@@ -259,9 +261,10 @@ contract StrandedRegistryTest is Test {
 
         uint256 unusedBefore = poster.balance;
         vm.prank(poster);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
         registry.withdrawBond(BOND);
-        assertEq(poster.balance, unusedBefore + BOND);
-        assertEq(registry.availableBond(poster), 0);
+        assertEq(poster.balance, unusedBefore);
+        assertEq(registry.availableBond(poster), BOND);
         assertEq(registry.findBond(key), BOND);
 
         vm.prank(poster);
@@ -287,8 +290,76 @@ contract StrandedRegistryTest is Test {
         vm.warp(block.timestamp + 2 days);
         uint256 reclaimBefore = poster.balance;
         vm.prank(poster);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
         registry.reclaimExpired(key);
-        assertEq(poster.balance, reclaimBefore + BOND);
+        assertEq(poster.balance, reclaimBefore);
+        assertEq(registry.findBond(key), BOND);
+        assertFalse(registry.claimed(key));
+
+        vm.prank(owner);
+        registry.unpause();
+
+        vm.prank(poster);
+        registry.withdrawBond(BOND);
+        assertEq(poster.balance, unusedBefore + BOND);
+        assertEq(registry.availableBond(poster), 0);
+
+        vm.prank(poster);
+        registry.reclaimExpired(key);
+        assertEq(poster.balance, unusedBefore + BOND + BOND);
+        assertEq(registry.findBond(key), 0);
+        assertTrue(registry.claimed(key));
+        assertEq(address(registry).balance, 0);
+    }
+
+    function test_pause_withdrawBond_revertsEnforcedPause() public {
+        vm.prank(poster);
+        registry.depositBond{value: BOND}();
+        vm.prank(owner);
+        registry.pause();
+
+        vm.prank(poster);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        registry.withdrawBond(BOND);
+        assertEq(registry.posterBond(poster), BOND);
+        assertEq(registry.availableBond(poster), BOND);
+    }
+
+    function test_pause_reclaimExpired_revertsEnforcedPause() public {
+        bytes32 key = _register(FIND_AMOUNT, 0);
+        vm.warp(block.timestamp + 2 days);
+        vm.prank(owner);
+        registry.pause();
+
+        vm.prank(poster);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        registry.reclaimExpired(key);
+        assertEq(registry.findBond(key), BOND);
+        assertFalse(registry.claimed(key));
+    }
+
+    function test_unpause_withdrawBondAndReclaimExpiredSucceed() public {
+        vm.prank(poster);
+        registry.depositBond{value: BOND}();
+        bytes32 key = _register(FIND_AMOUNT, 0);
+
+        vm.prank(owner);
+        registry.pause();
+        vm.prank(owner);
+        registry.unpause();
+
+        uint256 beforeWithdraw = poster.balance;
+        vm.prank(poster);
+        registry.withdrawBond(BOND);
+        assertEq(poster.balance, beforeWithdraw + BOND);
+        assertEq(registry.availableBond(poster), 0);
+        assertEq(registry.findBond(key), BOND);
+
+        vm.warp(block.timestamp + 2 days);
+        uint256 beforeReclaim = poster.balance;
+        vm.prank(poster);
+        registry.reclaimExpired(key);
+        assertEq(poster.balance, beforeReclaim + BOND);
         assertEq(registry.findBond(key), 0);
         assertTrue(registry.claimed(key));
         assertEq(address(registry).balance, 0);
@@ -486,16 +557,17 @@ contract StrandedRegistryTest is Test {
 
     function test_M4_reclaimExpired_worksWhilePaused() public {
         bytes32 key = _register(FIND_AMOUNT, 0);
+        vm.warp(block.timestamp + 2 days);
         vm.prank(owner);
         registry.pause();
-        vm.warp(block.timestamp + 2 days);
 
         uint256 posterBefore = poster.balance;
         vm.prank(poster);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
         registry.reclaimExpired(key);
-        assertEq(poster.balance, posterBefore + BOND);
-        assertEq(registry.findBond(key), 0);
-        assertTrue(registry.claimed(key));
+        assertEq(poster.balance, posterBefore);
+        assertEq(registry.findBond(key), BOND);
+        assertFalse(registry.claimed(key));
     }
 
     // --- L-4 claimFind requires find.chainId == block.chainid ------------------------
@@ -527,9 +599,7 @@ contract StrandedRegistryTest is Test {
     function test_deployScript_refusesMainnet() public {
         DeployStrandedRegistry script = new DeployStrandedRegistry();
         vm.chainId(1);
-        vm.expectRevert(
-            bytes("DeployStrandedRegistry: testnet only (Base Sepolia 84532 or Arb Sepolia 421614)")
-        );
+        vm.expectRevert(bytes("DeployStrandedRegistry: testnet only (Base Sepolia 84532 or Arb Sepolia 421614)"));
         script.run();
     }
 
@@ -553,14 +623,20 @@ contract StrandedRegistryTest is Test {
         assertEq(deployed.gasRescueSwap(), address(mockSwap));
     }
 
-    function _register(uint256 amount, uint256 bounty) internal returns (bytes32 key) {
+    function _register(
+        uint256 amount,
+        uint256 bounty
+    ) internal returns (bytes32 key) {
         vm.prank(poster);
         key = registry.registerFind{value: BOND}(
             holder, address(token), amount, bounty, ARB_SEPOLIA, block.timestamp + 1 days
         );
     }
 
-    function _recordRescue(uint256 nonce, uint256 amount) internal {
+    function _recordRescue(
+        uint256 nonce,
+        uint256 amount
+    ) internal {
         mockSwap.recordRescue(holder, nonce, address(token), amount, rescuer);
     }
 }

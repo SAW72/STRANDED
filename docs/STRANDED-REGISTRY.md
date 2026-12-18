@@ -1,4 +1,4 @@
-# StrandedRegistry — Phase 2 Thin Registry (v1.3)
+# StrandedRegistry - Phase 2 Thin Registry (v1.3)
 
 **Status:** Non-production scaffold. Testnet only. Do **not** deploy to mainnet.
 **Auditor gate (this revision):** H-1, H-2, M-3, M-4, L-4 addressed on `StrandedRegistry` only. GasRescueSwap / Lens unchanged.
@@ -21,7 +21,7 @@ This remains a **scaffold** until a firm audit / mainnet gate.
 | --- | --- |
 | **Poster** | Discovers a stranded balance, registers it with a per-find bond + optional native bounty. |
 | **Relayer / rescuer** | Allowlisted on `GasRescueSwap`. Executes the rescue, then claims the find. Earns bounty (native wei, from this find's bond) + recorded finder fee (5% of *token* amount, cap 10%, event-only). |
-| **Holder** | The stranded wallet owner — gets the remainder home via GasRescueSwap. |
+| **Holder** | The stranded wallet owner - gets the remainder home via GasRescueSwap. |
 | **Owner** | Sets fee %, min bond, pause. `Ownable2Step`; renounce disabled. |
 
 ## Claim proof
@@ -48,7 +48,7 @@ Exact `amountIn == find.amount` is required. Partial rescues do not claim (follo
 availableBond(poster) = posterBond[poster] - lockedBond[poster]
 ```
 
-`withdrawBond` pays only `availableBond`. Active find locks cannot be withdrawn. That keeps `claimFind` solvent: the ETH for bounty + leftover refund stays in the contract until claim or reclaim. `withdrawBond` stays open while the registry is paused.
+`withdrawBond` pays only `availableBond`. Active find locks cannot be withdrawn. That keeps `claimFind` solvent: the ETH for bounty + leftover refund stays in the contract until claim or reclaim. `withdrawBond` reverts with `Pausable.EnforcedPause` while the registry is paused. It works again after `unpause()`.
 
 On a valid claim the contract pays bounty (if any) and refunds the leftover **from that find's bond only**, then drops that amount from `lockedBond` and `posterBond`. Other finds and unused `depositBond` / `receive` balances stay.
 
@@ -68,7 +68,7 @@ On a valid claim the contract pays bounty (if any) and refunds the leftover **fr
 
 ## Expired reclaim (M-4)
 
-`reclaimExpired(findKey)` — **poster only**, any pause state:
+`reclaimExpired(findKey)` - **poster only**, and only while the registry is not paused:
 
 1. Find exists, caller is `find.poster`, not yet claimed, `find.chainId == block.chainid`, `block.timestamp > deadline`.
 2. Clears `findBond`, marks `claimed`, releases the lock, refunds the full find bond to the poster.
@@ -79,7 +79,7 @@ Expired finds stay locked against `withdrawBond` until this path runs. That keep
 ## Flow
 
 1. Poster calls `registerFind(holder, token, amount, bountyWei, chainId, deadline)` with `msg.value >= minBond` and `bountyWei <= msg.value`.
-2. `findKey = keccak256(poster, holder, token, chainId, nonce)` — first writer wins. Bond is stored per-find and locked.
+2. `findKey = keccak256(poster, holder, token, chainId, nonce)` - first writer wins. Bond is stored per-find and locked.
 3. Allowlisted relayer executes `GasRescueSwap.rescueWithPermit` / `rescueWithPermit2` for that holder / token / amount. The swap writes `rescueReceipt[holder][nonce]`.
 4. That same relayer calls `claimFind(findKey, rescueNonce)` on the same chain.
 5. Contract pays bounty from `findBond[findKey]` to the relayer; refunds the leftover find bond to the poster; emits `FindClaimed`. Other finds are untouched.
@@ -90,7 +90,7 @@ Expired finds stay locked against `withdrawBond` until this path runs. That keep
 - **Proof of ownership:** poster could register a fake balance. Mitigation: bond + dispute window (deferred).
 - **Spam:** rate limit + bond (in). Automated filtering (deferred).
 - **Finder-fee legality:** service-fee framing; consult counsel before mainnet.
-- **Griefing:** poster registers, never funds bounty — bounty is optional.
+- **Griefing:** poster registers, never funds bounty - bounty is optional.
 - **Same-tx rescue+claim:** still two transactions.
 - **Ops (not this PR):** multi-relayer; Permit2 preference / allowance-skip for permit grief.
 

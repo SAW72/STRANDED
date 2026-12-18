@@ -196,7 +196,7 @@ contract ArbSepoliaLiveTest is Test {
                 '"feePostureNote":"match=flat-1pct-tokenIn; amountSwap=20pct-gas-topup-not-fee; slip=100bps-fail-closed; usd-hybrid=deferred-not-a-relayer-bug; owner=Relayer-Backend-do-not-rewrite"'
             )
         );
-        if (LIVE_RELAYER.balance < 0.10 ether) {
+        if (LIVE_RELAYER.balance < 0.1 ether) {
             assertTrue(_contains(json, '"hotWalletUnderfunded":true'), "KNOW: hot wallet still below ~0.10 ETH");
             assertTrue(_contains(json, '"liveSubmitBlocked":true'));
             assertTrue(_contains(json, '"recommendedJudgePath":"fixture-demo-no-top-up"'));

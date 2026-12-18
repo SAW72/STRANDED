@@ -12,19 +12,27 @@ contract MockFeeOnTransferToken is ERC20, ERC20Permit {
 
     error FeeTooHigh();
 
-    constructor(string memory name_, string memory symbol_, uint256 feeBps_)
-        ERC20(name_, symbol_)
-        ERC20Permit(name_)
-    {
+    constructor(
+        string memory name_,
+        string memory symbol_,
+        uint256 feeBps_
+    ) ERC20(name_, symbol_) ERC20Permit(name_) {
         if (feeBps_ >= BPS_DENOMINATOR) revert FeeTooHigh();
         FEE_BPS = feeBps_;
     }
 
-    function mint(address to, uint256 amount) external {
+    function mint(
+        address to,
+        uint256 amount
+    ) external {
         _mint(to, amount);
     }
 
-    function _update(address from, address to, uint256 amount) internal override {
+    function _update(
+        address from,
+        address to,
+        uint256 amount
+    ) internal override {
         if (from != address(0) && to != address(0) && FEE_BPS > 0) {
             uint256 fee = (amount * FEE_BPS) / BPS_DENOMINATOR;
             super._update(from, to, amount - fee);

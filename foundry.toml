@@ -22,6 +22,8 @@ int_types = "long"
 multiline_func_header = "params_first"
 quote_style = "double"
 number_underscore = "thousands"
+# Spencer: src/GasRescueSwap.sol stays byte-for-byte unchanged. Do not format it.
+ignore = ["src/GasRescueSwap.sol"]
 
 [rpc_endpoints]
 base_sepolia = "${BASE_SEPOLIA_RPC_URL}"

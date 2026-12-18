@@ -346,8 +346,7 @@ contract ArbSepoliaH1Test is Test {
         uint256 amountIn = 1 ether;
         uint256 amountSwap = 0.2 ether;
         uint256 deadline = block.timestamp + 1 hours;
-        bytes memory swapData =
-            abi.encodeWithSelector(LockedDemoSwapRouter.swapExact.selector, token, amountSwap, user);
+        bytes memory swapData = abi.encodeWithSelector(LockedDemoSwapRouter.swapExact.selector, token, amountSwap, user);
         IGasRescueSwap.Order memory order = IGasRescueSwap.Order({
             user: user,
             tokenIn: token,
