@@ -14,10 +14,12 @@ interface IGasRescueSwapProof {
         address relayer;
     }
 
-    function relayers(address relayer) external view returns (bool);
+    function relayers(
+        address relayer
+    ) external view returns (bool);
 
-    function rescueReceipt(address user, uint256 nonce)
-        external
-        view
-        returns (address tokenIn, uint256 amountIn, address relayer);
+    function rescueReceipt(
+        address user,
+        uint256 nonce
+    ) external view returns (address tokenIn, uint256 amountIn, address relayer);
 }

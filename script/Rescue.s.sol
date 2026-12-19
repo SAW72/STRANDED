@@ -54,20 +54,21 @@ contract RescueWithPermit is Script {
         console2.log("nonce      ", order.nonce);
     }
 
-    function _signOrder(GasRescue rescue, IGasRescue.Order memory order, uint256 userKey)
-        internal
-        view
-        returns (bytes memory)
-    {
+    function _signOrder(
+        GasRescue rescue,
+        IGasRescue.Order memory order,
+        uint256 userKey
+    ) internal view returns (bytes memory) {
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(userKey, rescue.hashOrder(order));
         return abi.encodePacked(r, s, v);
     }
 
-    function _signPermit(address token, address spender, IGasRescue.Order memory order, uint256 userKey)
-        internal
-        view
-        returns (uint8 v, bytes32 r, bytes32 s)
-    {
+    function _signPermit(
+        address token,
+        address spender,
+        IGasRescue.Order memory order,
+        uint256 userKey
+    ) internal view returns (uint8 v, bytes32 r, bytes32 s) {
         bytes32 domainSeparator = IERC20Permit(token).DOMAIN_SEPARATOR();
         uint256 permitNonce = IERC20Permit(token).nonces(order.user);
         bytes32 structHash =

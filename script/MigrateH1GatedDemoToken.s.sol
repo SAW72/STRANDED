@@ -237,9 +237,7 @@ contract MigrateH1GatedDemoToken is Script {
         GatedDemoToken token = GatedDemoToken(cfg.existingToken);
         _requireExisting(token);
         deployed = address(token);
-        require(
-            swap.allowedTokens(deployed) && swap.eip2612Tokens(deployed), "MigrateH1: Phase A not applied"
-        );
+        require(swap.allowedTokens(deployed) && swap.eip2612Tokens(deployed), "MigrateH1: Phase A not applied");
 
         bool delistGrtt = swap.allowedTokens(LIVE_GRTT);
         bool delistGmock = swap.allowedTokens(LIVE_GMOCK);
@@ -290,16 +288,15 @@ contract MigrateH1GatedDemoToken is Script {
     ) internal view {
         require(address(token).code.length > 0, "MigrateH1: EXISTING_TOKEN has no code");
         require(
-            keccak256(bytes(token.name())) == keccak256(bytes("Stranded Demo Token")),
-            "MigrateH1: EXISTING_TOKEN name"
+            keccak256(bytes(token.name())) == keccak256(bytes("Stranded Demo Token")), "MigrateH1: EXISTING_TOKEN name"
         );
         require(keccak256(bytes(token.symbol())) == keccak256(bytes("SDEMO")), "MigrateH1: EXISTING_TOKEN symbol");
         require(token.totalSupply() == TOTAL_SUPPLY, "MigrateH1: EXISTING_TOKEN supply");
         require(!_hasMintSelector(address(token)), "MigrateH1: EXISTING_TOKEN mint selector");
         require(_codeHas(address(token), PERMIT_SELECTOR), "MigrateH1: EXISTING_TOKEN EIP-2612");
         require(token.DOMAIN_SEPARATOR() != bytes32(0), "MigrateH1: EXISTING_TOKEN EIP-2612");
-        bool splitIntact = token.balanceOf(DEMO_HOLDER) >= DEMO_ALLOCATION
-            && token.balanceOf(OWNER) >= STEWARD_ALLOCATION;
+        bool splitIntact =
+            token.balanceOf(DEMO_HOLDER) >= DEMO_ALLOCATION && token.balanceOf(OWNER) >= STEWARD_ALLOCATION;
         if (!splitIntact) {
             console2.log("EXISTING_TOKEN balances have moved since the constructor");
             console2.log("demo balance    ", token.balanceOf(DEMO_HOLDER));

@@ -321,7 +321,12 @@ contract GasRescueLensTest is Test {
                 '"feePostureNote":"match=flat-1pct-tokenIn; amountSwap=20pct-gas-topup-not-fee; slip=100bps-fail-closed; usd-hybrid=deferred-not-a-relayer-bug; owner=Relayer-Backend-do-not-rewrite"'
             )
         );
-        assertTrue(_contains(json, string.concat('"hotWallet":"', vm.toString(address(0x8240124dc78a27c80354Ca813Df12aa2888A9AF6)), '"')));
+        assertTrue(
+            _contains(
+                json,
+                string.concat('"hotWallet":"', vm.toString(address(0x8240124dc78a27c80354Ca813Df12aa2888A9AF6)), '"')
+            )
+        );
         assertTrue(_contains(json, '"hotWalletMinWei":"100000000000000000"'));
         assertTrue(_contains(json, '"hotWalletUnderfunded":true'), "anvil hot wallet starts at 0");
         assertTrue(_contains(json, '"liveSubmitBlocked":true'));
@@ -344,7 +349,7 @@ contract GasRescueLensTest is Test {
         assertTrue(_contains(lowHot, '"liveSubmitBlocked":true'));
         assertTrue(_contains(lowHot, '"recommendedJudgePath":"fixture-demo-no-top-up"'));
 
-        vm.deal(0x8240124dc78a27c80354Ca813Df12aa2888A9AF6, 0.10 ether);
+        vm.deal(0x8240124dc78a27c80354Ca813Df12aa2888A9AF6, 0.1 ether);
         string memory fundedHot = script.reportJson(
             user, 1, 100 ether, nativeTo, bytes32(0), ArbSepoliaDemoPath.GRTT, address(rescue), address(lens)
         );

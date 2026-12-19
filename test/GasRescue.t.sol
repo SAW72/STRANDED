@@ -45,7 +45,7 @@ contract GasRescueTest is Test {
         rescue = new GasRescue(owner, relayer);
         token = new MockERC20Permit("Mock USD", "mUSD");
         assertEq(token.decimals(), 18);
-        token.mint(user, 1_000 ether);
+        token.mint(user, 1000 ether);
 
         vm.prank(owner);
         rescue.setTokenAllowed(address(token), true);
@@ -231,8 +231,8 @@ contract GasRescueTest is Test {
     }
 
     function test_feeOnTransfer_revertsMismatch() public {
-        MockFeeOnTransferToken fot = new MockFeeOnTransferToken("Fee Token", "FOT", 1_000);
-        fot.mint(user, 1_000 ether);
+        MockFeeOnTransferToken fot = new MockFeeOnTransferToken("Fee Token", "FOT", 1000);
+        fot.mint(user, 1000 ether);
         vm.prank(owner);
         rescue.setTokenAllowed(address(fot), true);
 
@@ -276,7 +276,7 @@ contract GasRescueTest is Test {
     }
 
     function test_underfunded_doesNotBurnNonce() public {
-        IGasRescue.Order memory order = _defaultOrder(address(token), 2_000 ether, 3 ether, 1);
+        IGasRescue.Order memory order = _defaultOrder(address(token), 2000 ether, 3 ether, 1);
         (bytes memory orderSig, uint8 v, bytes32 r, bytes32 s) = _signOrderAndPermit(order, address(token), USER_PK);
 
         vm.expectRevert(GasRescue.Underfunded.selector);
@@ -334,9 +334,12 @@ contract GasRescueTest is Test {
         );
     }
 
-    function _assertReentrantAttack(bool onPermit, bool onTransfer) internal {
+    function _assertReentrantAttack(
+        bool onPermit,
+        bool onTransfer
+    ) internal {
         ReentrantToken evil = new ReentrantToken();
-        evil.mint(user, 1_000 ether);
+        evil.mint(user, 1000 ether);
         vm.prank(owner);
         rescue.setTokenAllowed(address(evil), true);
 
@@ -350,11 +353,12 @@ contract GasRescueTest is Test {
         rescue.rescueWithPermit(order, orderSig, v, r, s);
     }
 
-    function _defaultOrder(address token_, uint256 amount, uint256 feeAmount, uint256 nonce)
-        internal
-        view
-        returns (IGasRescue.Order memory)
-    {
+    function _defaultOrder(
+        address token_,
+        uint256 amount,
+        uint256 feeAmount,
+        uint256 nonce
+    ) internal view returns (IGasRescue.Order memory) {
         return IGasRescue.Order({
             user: user,
             token: token_,
@@ -366,26 +370,31 @@ contract GasRescueTest is Test {
         });
     }
 
-    function _signOrderAndPermit(IGasRescue.Order memory order, address token_, uint256 pk)
-        internal
-        view
-        returns (bytes memory orderSig, uint8 v, bytes32 r, bytes32 s)
-    {
+    function _signOrderAndPermit(
+        IGasRescue.Order memory order,
+        address token_,
+        uint256 pk
+    ) internal view returns (bytes memory orderSig, uint8 v, bytes32 r, bytes32 s) {
         orderSig = _signOrder(order, pk);
         (v, r, s) = _signPermit(token_, order.user, order.amount, order.deadline, pk);
     }
 
-    function _signOrder(IGasRescue.Order memory order, uint256 pk) internal view returns (bytes memory) {
+    function _signOrder(
+        IGasRescue.Order memory order,
+        uint256 pk
+    ) internal view returns (bytes memory) {
         bytes32 digest = rescue.hashOrder(order);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
         return abi.encodePacked(r, s, v);
     }
 
-    function _signPermit(address token_, address owner_, uint256 value, uint256 deadline, uint256 pk)
-        internal
-        view
-        returns (uint8 v, bytes32 r, bytes32 s)
-    {
+    function _signPermit(
+        address token_,
+        address owner_,
+        uint256 value,
+        uint256 deadline,
+        uint256 pk
+    ) internal view returns (uint8 v, bytes32 r, bytes32 s) {
         bytes32 domainSeparator = IERC20Permit(token_).DOMAIN_SEPARATOR();
         uint256 nonce = IERC20Permit(token_).nonces(owner_);
         bytes32 structHash = keccak256(abi.encode(PERMIT_TYPEHASH, owner_, address(rescue), value, nonce, deadline));

@@ -21,10 +21,11 @@ import {IGasRescueSwapProof} from "./interfaces/IGasRescueSwapProof.sol";
 ///         No token. Testnet only.
 ///         Kill switch: the `Ownable2Step` owner (renounce disabled) pauses
 ///         new value-in (`registerFind`, `depositBond`, value-bearing
-///         `receive`) and `claimFind`. `withdrawBond` and `reclaimExpired`
-///         stay open so a poster can exit. Fee and min-bond setters stay
-///         callable while paused.
-///         Non-production scaffold — do not deploy to mainnet.
+///         `receive`), `claimFind`, `withdrawBond`, and `reclaimExpired`.
+///         While paused, a poster cannot withdraw unused bond or reclaim an
+///         expired find until the owner calls `unpause()`. Fee and min-bond
+///         setters stay callable while paused.
+///         Non-production scaffold - do not deploy to mainnet.
 /// @dev This is the "search market" layer. v1 rescues tokens the owner can't reach;
 ///      this lets the owner *advertise* the stranded balance and pay a bounty to
 ///      the relayer that brings it home. Same dog, bigger yard.
@@ -38,9 +39,9 @@ contract StrandedRegistry is IStrandedRegistry, Ownable2Step, Pausable, Reentran
     );
 
     /// @dev Default finder's fee: 5% of rescued *token* value, capped at 10%.
-    ///      Emitted on claim for off-chain settlement only — never paid as wei.
+    ///      Emitted on claim for off-chain settlement only - never paid as wei.
     uint256 public constant DEFAULT_FINDER_FEE_BPS = 500; // 5%
-    uint256 public constant MAX_FINDER_FEE_BPS = 1_000; // 10%
+    uint256 public constant MAX_FINDER_FEE_BPS = 1000; // 10%
     /// @dev Minimum posting bond to deter spam (refundable on valid claim or expiry).
     uint256 public constant MIN_BOND = 0.001 ether;
 
@@ -73,11 +74,7 @@ contract StrandedRegistry is IStrandedRegistry, Ownable2Step, Pausable, Reentran
         uint256 chainId
     );
     event FindClaimed(
-        bytes32 indexed findKey,
-        address indexed rescuer,
-        address indexed holder,
-        uint256 finderFee,
-        uint256 bountyPaid
+        bytes32 indexed findKey, address indexed rescuer, address indexed holder, uint256 finderFee, uint256 bountyPaid
     );
     event FindReclaimed(bytes32 indexed findKey, address indexed poster, uint256 amount);
     event BondDeposited(address indexed poster, uint256 amount);
@@ -105,18 +102,25 @@ contract StrandedRegistry is IStrandedRegistry, Ownable2Step, Pausable, Reentran
     error InvalidSignature();
     error TransferFailed();
 
-    constructor(address initialOwner, address gasRescueSwap_) Ownable(initialOwner) EIP712("StrandedRegistry", "1") {
+    constructor(
+        address initialOwner,
+        address gasRescueSwap_
+    ) Ownable(initialOwner) EIP712("StrandedRegistry", "1") {
         if (initialOwner == address(0) || gasRescueSwap_ == address(0)) revert ZeroAddress();
         gasRescueSwap = gasRescueSwap_;
     }
 
     /// @inheritdoc IStrandedRegistry
-    function finds(bytes32 findKey) external view returns (Find memory) {
+    function finds(
+        bytes32 findKey
+    ) external view returns (Find memory) {
         return _finds[findKey];
     }
 
     /// @inheritdoc IStrandedRegistry
-    function availableBond(address poster) public view returns (uint256) {
+    function availableBond(
+        address poster
+    ) public view returns (uint256) {
         return posterBond[poster] - lockedBond[poster];
     }
 
@@ -146,8 +150,10 @@ contract StrandedRegistry is IStrandedRegistry, Ownable2Step, Pausable, Reentran
     }
 
     /// @notice Withdraw unused (unlocked) bond. Active `findBond` locks are excluded (H-1).
-    ///         Stays open while paused so a poster can exit unused bond.
-    function withdrawBond(uint256 amount) external nonReentrant {
+    ///         Reverts while paused (`Pausable.EnforcedPause`).
+    function withdrawBond(
+        uint256 amount
+    ) external nonReentrant whenNotPaused {
         uint256 available = availableBond(msg.sender);
         if (amount > available) {
             if (amount > posterBond[msg.sender]) revert InsufficientBond();
@@ -161,7 +167,7 @@ contract StrandedRegistry is IStrandedRegistry, Ownable2Step, Pausable, Reentran
 
     /// @notice Permissionless: anyone can register a known stranded balance.
     ///         Requires a bond; optional bounty is native wei paid from that bond.
-    ///         findKey = keccak256(poster, holder, token, chainId, nonce) — first writer wins.
+    ///         findKey = keccak256(poster, holder, token, chainId, nonce) - first writer wins.
     function registerFind(
         address holder,
         address token,
@@ -174,7 +180,7 @@ contract StrandedRegistry is IStrandedRegistry, Ownable2Step, Pausable, Reentran
         if (chainId != block.chainid) revert ChainIdMismatch();
         if (holder == address(0) || token == address(0)) revert ZeroAddress();
         if (amount == 0) revert InvalidFind();
-        // H-2: bounty is native wei, funded by this find's bond — never token units.
+        // H-2: bounty is native wei, funded by this find's bond - never token units.
         if (bounty > msg.value) revert BountyTooHigh();
         if (msg.value < minBond) revert BondTooLow();
         if (block.timestamp > deadline) revert ExpiredDeadline();
@@ -205,7 +211,7 @@ contract StrandedRegistry is IStrandedRegistry, Ownable2Step, Pausable, Reentran
 
     /// @notice Relayer claims a find after a completed GasRescueSwap rescue.
     ///         Bounty (if any) and the leftover find bond are paid from *this*
-    ///         find's `findBond` only — other finds and unused `posterBond` stay.
+    ///         find's `findBond` only - other finds and unused `posterBond` stay.
     /// @param findKey Registry key from `registerFind`.
     /// @param rescueNonce `Order.nonce` consumed by the matching rescue.
     /// @dev Proof gate:
@@ -217,7 +223,10 @@ contract StrandedRegistry is IStrandedRegistry, Ownable2Step, Pausable, Reentran
     ///      Bounty is paid to `msg.sender` (the executing relayer). Callers cannot
     ///      choose a different rescuer. Rescue itself stays a separate tx so this
     ///      contract remains thin.
-    function claimFind(bytes32 findKey, uint256 rescueNonce) external nonReentrant whenNotPaused {
+    function claimFind(
+        bytes32 findKey,
+        uint256 rescueNonce
+    ) external nonReentrant whenNotPaused {
         Find storage f = _finds[findKey];
         if (f.registeredAt == 0) revert FindNotFound();
         if (claimed[findKey]) revert AlreadyClaimed();
@@ -264,8 +273,10 @@ contract StrandedRegistry is IStrandedRegistry, Ownable2Step, Pausable, Reentran
 
     /// @notice Poster reclaims an unclaimed find's bond after `deadline` (M-4).
     ///         Marks the find claimed so a late receipt cannot still pay out.
-    ///         Stays open while paused so a poster can exit an expired find.
-    function reclaimExpired(bytes32 findKey) external nonReentrant {
+    ///         Reverts while paused (`Pausable.EnforcedPause`).
+    function reclaimExpired(
+        bytes32 findKey
+    ) external nonReentrant whenNotPaused {
         Find storage f = _finds[findKey];
         if (f.registeredAt == 0) revert FindNotFound();
         if (msg.sender != f.poster) revert NotPoster();
@@ -286,13 +297,17 @@ contract StrandedRegistry is IStrandedRegistry, Ownable2Step, Pausable, Reentran
         emit FindReclaimed(findKey, f.poster, bond);
     }
 
-    function setFinderFeeBps(uint256 bps) external onlyOwner {
+    function setFinderFeeBps(
+        uint256 bps
+    ) external onlyOwner {
         if (bps > MAX_FINDER_FEE_BPS) revert InvalidFind();
         finderFeeBps = bps;
         emit FinderFeeUpdated(bps);
     }
 
-    function setMinBond(uint256 amount) external onlyOwner {
+    function setMinBond(
+        uint256 amount
+    ) external onlyOwner {
         minBond = amount;
         emit MinBondUpdated(amount);
     }
@@ -305,33 +320,33 @@ contract StrandedRegistry is IStrandedRegistry, Ownable2Step, Pausable, Reentran
         _unpause();
     }
 
-    function _isAllowedTestnet(uint256 chainId) internal pure returns (bool) {
+    function _isAllowedTestnet(
+        uint256 chainId
+    ) internal pure returns (bool) {
         return chainId == BASE_SEPOLIA_CHAIN_ID || chainId == ARB_SEPOLIA_CHAIN_ID;
     }
 
     /// @dev Drop a find's lock from both `lockedBond` and `posterBond`.
-    function _releaseLockedBond(address poster, uint256 bond) internal {
+    function _releaseLockedBond(
+        address poster,
+        uint256 bond
+    ) internal {
         if (lockedBond[poster] < bond || posterBond[poster] < bond) revert InsufficientBond();
         lockedBond[poster] -= bond;
         posterBond[poster] -= bond;
     }
 
     /// @notice Hash a Find for off-chain signing (optional attestation).
-    function hashFind(Find calldata f) external view returns (bytes32) {
+    function hashFind(
+        Find calldata f
+    ) external view returns (bytes32) {
         return _hashTypedDataV4(keccak256(_encodeFind(f)));
     }
 
-    function _encodeFind(Find calldata f) internal pure returns (bytes memory) {
-        return abi.encode(
-            FIND_TYPEHASH,
-            f.poster,
-            f.holder,
-            f.token,
-            f.amount,
-            f.bounty,
-            f.chainId,
-            f.deadline,
-            f.nonce
-        );
+    function _encodeFind(
+        Find calldata f
+    ) internal pure returns (bytes memory) {
+        return
+            abi.encode(FIND_TYPEHASH, f.poster, f.holder, f.token, f.amount, f.bounty, f.chainId, f.deadline, f.nonce);
     }
 }
