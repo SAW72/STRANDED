@@ -81,6 +81,7 @@ contract StrandedDestRescueAdapter is Ownable2Step, Pausable, ReentrancyGuard {
     error WrongDestChain(uint64 destChainId);
     error WrongSourceChain(uint64 sourceChainId);
     error InvalidAttestation();
+    error AttestationExpired(uint64 expiresAt);
     error AttestationRejected();
     error InsufficientLiquidity(address token, uint256 have, uint256 need);
     error LengthMismatch();
@@ -151,6 +152,22 @@ contract StrandedDestRescueAdapter is Ownable2Step, Pausable, ReentrancyGuard {
         revert("OwnershipCannotBeRenounced");
     }
 
+    /// @dev Fails before `pendingOwner` is set when `newOwner` is the guardian.
+    function transferOwnership(
+        address newOwner
+    ) public override onlyOwner {
+        _rejectOwnerCandidate(newOwner);
+        super.transferOwnership(newOwner);
+    }
+
+    /// @dev Also covers `acceptOwnership`.
+    function _transferOwnership(
+        address newOwner
+    ) internal override {
+        _rejectOwnerCandidate(newOwner);
+        super._transferOwnership(newOwner);
+    }
+
     function tokenCaps(
         address token
     ) external view returns (uint256 perTxCap, uint256 dailyCap) {
@@ -198,8 +215,7 @@ contract StrandedDestRescueAdapter is Ownable2Step, Pausable, ReentrancyGuard {
             att.ticketId == bytes32(0) || att.token == address(0) || att.recipient == address(0) || att.amount == 0
                 || att.checkpointHash == bytes32(0)
         ) revert InvalidAttestation();
-
-        _caps.requireRoom(att.token, att.amount);
+        if (att.expiresAt == 0 || block.timestamp >= att.expiresAt) revert AttestationExpired(att.expiresAt);
 
         uint256 balance = IERC20(att.token).balanceOf(address(this));
         if (balance < att.amount) revert InsufficientLiquidity(att.token, balance, att.amount);
@@ -254,6 +270,7 @@ contract StrandedDestRescueAdapter is Ownable2Step, Pausable, ReentrancyGuard {
     ) external onlyOwner {
         if (pendingCaps.pending) revert OpAlreadyPending();
         if (token == address(0)) revert ZeroAddress();
+        if ((perTxCap == 0) != (dailyCap == 0) || perTxCap > dailyCap) revert RollingWindowCaps.BadCapConfig();
         pendingCaps = PendingCaps({
             token: token,
             perTxCap: perTxCap,
@@ -344,8 +361,7 @@ contract StrandedDestRescueAdapter is Ownable2Step, Pausable, ReentrancyGuard {
         address nextGuardian
     ) external onlyOwner {
         if (guardianChangePending) revert OpAlreadyPending();
-        if (nextGuardian == address(0)) revert ZeroAddress();
-        if (nextGuardian == owner()) revert GuardianMustDifferFromOwner();
+        _rejectGuardianCandidate(nextGuardian);
         queuedGuardian = nextGuardian;
         guardianExecuteAfter = uint64(block.timestamp + TIMELOCK_DELAY);
         guardianChangePending = true;
@@ -356,8 +372,7 @@ contract StrandedDestRescueAdapter is Ownable2Step, Pausable, ReentrancyGuard {
         if (!guardianChangePending) revert NoPendingOp();
         if (block.timestamp < guardianExecuteAfter) revert TimelockNotElapsed(guardianExecuteAfter);
         address nextGuardian = queuedGuardian;
-        if (nextGuardian == address(0)) revert ZeroAddress();
-        if (nextGuardian == owner()) revert GuardianMustDifferFromOwner();
+        _rejectGuardianCandidate(nextGuardian);
         guardianChangePending = false;
         guardianExecuteAfter = 0;
         queuedGuardian = address(0);
@@ -395,5 +410,18 @@ contract StrandedDestRescueAdapter is Ownable2Step, Pausable, ReentrancyGuard {
         unpausePending = false;
         unpauseExecuteAfter = 0;
         emit UnpauseCancelled();
+    }
+
+    function _rejectOwnerCandidate(
+        address newOwner
+    ) internal view {
+        if (newOwner == guardian) revert GuardianMustDifferFromOwner();
+    }
+
+    function _rejectGuardianCandidate(
+        address nextGuardian
+    ) internal view {
+        if (nextGuardian == address(0)) revert ZeroAddress();
+        if (nextGuardian == owner() || nextGuardian == pendingOwner()) revert GuardianMustDifferFromOwner();
     }
 }

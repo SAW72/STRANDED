@@ -250,8 +250,8 @@ contract StrandedRegistryTest is Test {
     }
 
     /// @dev Deposits, new finds, unused-bond withdraw, and expired reclaim all
-    ///      revert while paused. Exits work again after `unpause()`.
-    function test_pause_depositsRevert_exitsStayOpen() public {
+    ///      revert `EnforcedPause` while paused. After `unpause()`, both exits work.
+    function test_pause_depositsRevert_withdrawBondReverts() public {
         vm.prank(poster);
         registry.depositBond{value: BOND}();
         bytes32 key = _register(FIND_AMOUNT, 0);
@@ -555,7 +555,7 @@ contract StrandedRegistryTest is Test {
         registry.reclaimExpired(key);
     }
 
-    function test_M4_reclaimExpired_worksWhilePaused() public {
+    function test_M4_reclaimExpired_revertsWhilePaused() public {
         bytes32 key = _register(FIND_AMOUNT, 0);
         vm.warp(block.timestamp + 2 days);
         vm.prank(owner);

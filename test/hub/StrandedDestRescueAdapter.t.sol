@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+import {StdStorage, stdStorage} from "forge-std/StdStorage.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 
 import {IThyreosCheckpointVerifier} from "../../src/hub/IThyreosCheckpointVerifier.sol";
@@ -11,6 +12,7 @@ import {MockERC20} from "../../src/mocks/MockERC20.sol";
 import {HubSigners} from "./HubSigners.sol";
 
 contract StrandedDestRescueAdapterTest is HubSigners {
+    using stdStorage for StdStorage;
     ThyreosCheckpointVerifier verifier;
     StrandedDestRescueAdapter adapter;
     MockERC20 token;
@@ -40,6 +42,8 @@ contract StrandedDestRescueAdapterTest is HubSigners {
         verifier = new ThyreosCheckpointVerifier(owner, guardian, _attestors());
         token = new MockERC20("Mock", "M");
         adapter = _deploy(FEE_BPS);
+        vm.prank(owner);
+        verifier.bindDestAdapter(address(adapter));
 
         token.mint(funder, 10_000_000);
         vm.prank(funder);
@@ -168,6 +172,92 @@ contract StrandedDestRescueAdapterTest is HubSigners {
         assertTrue(adapter.paused());
     }
 
+    function test_release_revertsWhenExpiryMissingOrElapsed() public {
+        IThyreosCheckpointVerifier.TicketAttestation memory zero = _att(keccak256("exp-0"), AMOUNT, 1, CP);
+        zero.expiresAt = 0;
+        bytes[] memory zeroSigs = _quorum(verifier.hashTicketAttestation(zero));
+        vm.prank(relayer);
+        vm.expectRevert(abi.encodeWithSelector(StrandedDestRescueAdapter.AttestationExpired.selector, uint64(0)));
+        adapter.releaseWithAttestation(zero, zeroSigs);
+        assertFalse(adapter.consumedTickets(zero.ticketId));
+
+        // Literal, not block.timestamp: via_ir re-reads a timestamp local after vm.warp.
+        uint64 expiry = uint64(1_700_000_000 + 2 hours);
+        IThyreosCheckpointVerifier.TicketAttestation memory early = _att(keccak256("exp-early"), AMOUNT, 2, CP);
+        early.expiresAt = expiry;
+        bytes[] memory earlySigs = _quorum(verifier.hashTicketAttestation(early));
+        vm.warp(expiry - 1);
+        vm.prank(relayer);
+        adapter.releaseWithAttestation(early, earlySigs);
+        assertTrue(adapter.consumedTickets(early.ticketId));
+
+        IThyreosCheckpointVerifier.TicketAttestation memory exact = _att(keccak256("exp-exact"), AMOUNT, 2, CP);
+        exact.expiresAt = expiry;
+        bytes[] memory exactSigs = _quorum(verifier.hashTicketAttestation(exact));
+        vm.warp(expiry);
+        vm.prank(relayer);
+        vm.expectRevert(abi.encodeWithSelector(StrandedDestRescueAdapter.AttestationExpired.selector, expiry));
+        adapter.releaseWithAttestation(exact, exactSigs);
+        assertFalse(adapter.consumedTickets(exact.ticketId));
+
+        vm.warp(expiry + 1);
+        vm.prank(relayer);
+        vm.expectRevert(abi.encodeWithSelector(StrandedDestRescueAdapter.AttestationExpired.selector, expiry));
+        adapter.releaseWithAttestation(exact, exactSigs);
+    }
+
+    function test_queueSetTokenCaps_rejectsBadConfig() public {
+        vm.startPrank(owner);
+        vm.expectRevert(RollingWindowCaps.BadCapConfig.selector);
+        adapter.queueSetTokenCaps(address(token), 0, 1);
+        vm.expectRevert(RollingWindowCaps.BadCapConfig.selector);
+        adapter.queueSetTokenCaps(address(token), 1, 0);
+        vm.expectRevert(RollingWindowCaps.BadCapConfig.selector);
+        adapter.queueSetTokenCaps(address(token), 10, 9);
+        adapter.queueSetTokenCaps(address(token), 0, 0);
+        vm.stopPrank();
+        (address queuedToken, uint256 perTx, uint256 daily,, bool pending) = adapter.pendingCaps();
+        assertTrue(pending);
+        assertEq(queuedToken, address(token));
+        assertEq(perTx, 0);
+        assertEq(daily, 0);
+    }
+
+    function test_roles_ownerAndGuardianStayDisjoint() public {
+        vm.prank(owner);
+        vm.expectRevert(StrandedDestRescueAdapter.GuardianMustDifferFromOwner.selector);
+        adapter.transferOwnership(guardian);
+        assertEq(adapter.pendingOwner(), address(0));
+
+        address alice = makeAddr("alice");
+        vm.prank(owner);
+        adapter.transferOwnership(alice);
+        assertEq(adapter.pendingOwner(), alice);
+        vm.prank(owner);
+        vm.expectRevert(StrandedDestRescueAdapter.GuardianMustDifferFromOwner.selector);
+        adapter.queueGuardian(owner);
+        vm.prank(owner);
+        vm.expectRevert(StrandedDestRescueAdapter.GuardianMustDifferFromOwner.selector);
+        adapter.queueGuardian(alice);
+
+        address bob = makeAddr("bob");
+        vm.prank(owner);
+        adapter.queueGuardian(bob);
+        vm.prank(owner);
+        adapter.transferOwnership(bob);
+        vm.warp(block.timestamp + 48 hours);
+        vm.prank(owner);
+        vm.expectRevert(StrandedDestRescueAdapter.GuardianMustDifferFromOwner.selector);
+        adapter.executeGuardian();
+        assertEq(adapter.guardian(), guardian);
+
+        stdstore.target(address(adapter)).sig("pendingOwner()").checked_write(guardian);
+        vm.prank(guardian);
+        vm.expectRevert(StrandedDestRescueAdapter.GuardianMustDifferFromOwner.selector);
+        adapter.acceptOwnership();
+        assertEq(adapter.owner(), owner);
+    }
+
     function test_constructor_revertsOnMainnet() public {
         vm.chainId(1);
         address[] memory tokens = new address[](0);
@@ -204,7 +294,8 @@ contract StrandedDestRescueAdapterTest is HubSigners {
             recipient: recipient,
             amount: amount,
             checkpointHeight: height,
-            checkpointHash: checkpointHash
+            checkpointHash: checkpointHash,
+            expiresAt: _futureExpiry()
         });
     }
 }

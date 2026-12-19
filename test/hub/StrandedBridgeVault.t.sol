@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+import {StdStorage, stdStorage} from "forge-std/StdStorage.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 
 import {IThyreosCheckpointVerifier} from "../../src/hub/IThyreosCheckpointVerifier.sol";
@@ -12,6 +14,7 @@ import {MockFeeOnTransferToken} from "../../src/mocks/MockFeeOnTransferToken.sol
 import {HubSigners} from "./HubSigners.sol";
 
 contract StrandedBridgeVaultTest is HubSigners {
+    using stdStorage for StdStorage;
     ThyreosCheckpointVerifier verifier;
     StrandedBridgeVault vault;
     MockERC20 token;
@@ -39,6 +42,8 @@ contract StrandedBridgeVaultTest is HubSigners {
         verifier = new ThyreosCheckpointVerifier(owner, guardian, _attestors());
         token = new MockERC20("Mock", "M");
         vault = _deploy(address(token), PER_TX, DAILY, FEE_BPS);
+        vm.prank(owner);
+        verifier.bindBridgeVault(address(vault));
 
         token.mint(user, 100_000_000);
         vm.prank(user);
@@ -182,10 +187,9 @@ contract StrandedBridgeVaultTest is HubSigners {
     }
 
     function test_reclaim_revertsWhenPaused_andWhenFinalized() public {
-        uint64 refundAfter = uint64(block.timestamp + 1 hours);
+        uint64 refundAfter = uint64(block.timestamp + 7 days);
         bytes32 ticketId = _lock(AMOUNT, refundAfter);
 
-        vm.warp(refundAfter);
         vm.prank(guardian);
         vault.pause();
         vm.prank(user);
@@ -194,15 +198,17 @@ contract StrandedBridgeVaultTest is HubSigners {
 
         vm.prank(owner);
         vault.queueUnpause();
-        vm.warp(uint256(refundAfter) + 48 hours);
+        vm.warp(block.timestamp + 48 hours);
         vm.prank(owner);
         vault.executeUnpause();
 
         _finalize(ticketId);
+        vm.warp(refundAfter);
         vm.prank(user);
         vm.expectRevert(abi.encodeWithSelector(StrandedBridgeVault.LockNotOpen.selector, ticketId));
         vault.reclaimExpiredLock(ticketId);
         assertEq(vault.finalizedCheckpoints(ticketId), CP);
+        assertEq(vault.finalizedBalance(address(token)), AMOUNT);
     }
 
     function test_guardianPauseIsImmediate() public {
@@ -233,6 +239,192 @@ contract StrandedBridgeVaultTest is HubSigners {
         assertEq(lock.amount, 9900);
         assertEq(lock.fee, 495);
         assertEq(feeToken.balanceOf(address(feeVault)), 9900);
+    }
+
+    function test_finalization_revertsWhenExpiryBreaksMarginOrIsElapsed() public {
+        uint64 refundAfter = uint64(block.timestamp + 4 hours);
+        bytes32 ticketId = _lock(AMOUNT, refundAfter);
+        uint64 latest = uint64(uint256(refundAfter) - vault.SAFETY_MARGIN());
+
+        IThyreosCheckpointVerifier.TicketAttestation memory zero = _finalization(ticketId, 0);
+        bytes[] memory zeroSigs = _quorum(verifier.hashTicketAttestation(zero));
+        vm.expectRevert(abi.encodeWithSelector(StrandedBridgeVault.AttestationExpired.selector, uint64(0)));
+        vault.markTicketFinalized(zero, zeroSigs);
+
+        IThyreosCheckpointVerifier.TicketAttestation memory late = _finalization(ticketId, latest + 1);
+        bytes[] memory lateSigs = _quorum(verifier.hashTicketAttestation(late));
+        vm.expectRevert(
+            abi.encodeWithSelector(StrandedBridgeVault.ExpiryBreaksMargin.selector, latest + 1, refundAfter)
+        );
+        vault.markTicketFinalized(late, lateSigs);
+        assertEq(uint8(vault.getLock(ticketId).status), uint8(StrandedBridgeVault.LockStatus.Open));
+
+        bytes32 other = _lock(100_000, refundAfter);
+        _finalize(other);
+        assertEq(vault.finalizedBalance(address(token)), 100_000);
+
+        IThyreosCheckpointVerifier.TicketAttestation memory atExpiry = _finalization(ticketId, latest);
+        bytes[] memory atExpirySigs = _quorum(verifier.hashTicketAttestation(atExpiry));
+        vm.warp(latest);
+        vm.expectRevert(abi.encodeWithSelector(StrandedBridgeVault.AttestationExpired.selector, latest));
+        vault.markTicketFinalized(atExpiry, atExpirySigs);
+        assertEq(uint8(vault.getLock(ticketId).status), uint8(StrandedBridgeVault.LockStatus.Open));
+    }
+
+    function test_finalizedBalance_tracksFinalizedOnly() public {
+        uint64 refundAfter = uint64(block.timestamp + 4 hours);
+        bytes32 openId = _lock(400_000, refundAfter);
+        assertEq(vault.finalizedBalance(address(token)), 0);
+        vm.prank(owner);
+        vm.expectRevert(
+            abi.encodeWithSelector(StrandedBridgeVault.InsufficientFinalized.selector, address(token), 0, 400_000)
+        );
+        vault.queueWithdrawFinalized(address(token), owner, 400_000);
+
+        bytes32 finId = _lock(400_000, refundAfter);
+        _finalize(finId);
+        assertEq(vault.finalizedBalance(address(token)), 400_000);
+        assertEq(uint8(vault.getLock(openId).status), uint8(StrandedBridgeVault.LockStatus.Open));
+        assertEq(uint8(vault.getLock(finId).status), uint8(StrandedBridgeVault.LockStatus.Finalized));
+    }
+
+    function test_withdrawFinalized_timelockZeroCancelAndOverBalance() public {
+        uint64 refundAfter = uint64(block.timestamp + 4 hours);
+        _finalize(_lock(400_000, refundAfter));
+        _finalize(_lock(400_000, refundAfter));
+        assertEq(vault.finalizedBalance(address(token)), 800_000);
+
+        vm.startPrank(owner);
+        vm.expectRevert(StrandedBridgeVault.ZeroAddress.selector);
+        vault.queueWithdrawFinalized(address(token), address(0), 1);
+        vm.expectRevert(StrandedBridgeVault.ZeroAmount.selector);
+        vault.queueWithdrawFinalized(address(token), owner, 0);
+        vm.expectRevert(
+            abi.encodeWithSelector(StrandedBridgeVault.InsufficientFinalized.selector, address(token), 800_000, 800_001)
+        );
+        vault.queueWithdrawFinalized(address(token), owner, 800_001);
+
+        address treasury = makeAddr("treasury");
+        bytes32 kept = vault.queueWithdrawFinalized(address(token), treasury, 100_000);
+        bytes32 dropped = vault.queueWithdrawFinalized(address(token), treasury, 100_000);
+        vault.cancelWithdrawFinalized(dropped);
+        vm.stopPrank();
+
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(StrandedBridgeVault.WithdrawalNotPending.selector, dropped));
+        vault.executeWithdrawFinalized(dropped);
+
+        (,,, uint64 executeAfter, bool pending) = vault.finalizedWithdrawals(kept);
+        assertTrue(pending);
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(StrandedBridgeVault.TimelockNotElapsed.selector, executeAfter));
+        vault.executeWithdrawFinalized(kept);
+        vm.warp(executeAfter - 1);
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(StrandedBridgeVault.TimelockNotElapsed.selector, executeAfter));
+        vault.executeWithdrawFinalized(kept);
+
+        vm.warp(executeAfter);
+        vm.prank(owner);
+        vault.executeWithdrawFinalized(kept);
+        assertEq(token.balanceOf(treasury), 100_000);
+        assertEq(vault.finalizedBalance(address(token)), 700_000);
+
+        vm.prank(owner);
+        bytes32 tooMuch = vault.queueWithdrawFinalized(address(token), treasury, 700_000);
+        vm.prank(owner);
+        bytes32 alsoTooMuch = vault.queueWithdrawFinalized(address(token), treasury, 700_000);
+        vm.warp(block.timestamp + 48 hours);
+        vm.prank(owner);
+        vault.executeWithdrawFinalized(tooMuch);
+        assertEq(vault.finalizedBalance(address(token)), 0);
+        vm.prank(owner);
+        vm.expectRevert(
+            abi.encodeWithSelector(StrandedBridgeVault.InsufficientFinalized.selector, address(token), 0, 700_000)
+        );
+        vault.executeWithdrawFinalized(alsoTooMuch);
+        assertEq(token.balanceOf(address(vault)), 0);
+    }
+
+    function test_withdrawFinalized_leavesOpenLockSolvent() public {
+        uint64 refundAfter = uint64(block.timestamp + 3 days);
+        bytes32 openId = _lock(400_000, refundAfter);
+        _finalize(_lock(400_000, refundAfter));
+
+        address treasury = makeAddr("treasury");
+        vm.prank(owner);
+        bytes32 opId = vault.queueWithdrawFinalized(address(token), treasury, 400_000);
+        vm.warp(block.timestamp + 48 hours);
+        vm.prank(owner);
+        vault.executeWithdrawFinalized(opId);
+
+        assertEq(token.balanceOf(treasury), 400_000);
+        assertEq(token.balanceOf(address(vault)), 400_000);
+        assertEq(vault.finalizedBalance(address(token)), 0);
+        assertEq(uint8(vault.getLock(openId).status), uint8(StrandedBridgeVault.LockStatus.Open));
+
+        vm.warp(refundAfter);
+        uint256 userBefore = token.balanceOf(user);
+        vm.prank(user);
+        vault.reclaimExpiredLock(openId);
+        assertEq(token.balanceOf(user), userBefore + 400_000);
+        assertEq(token.balanceOf(address(vault)), 0);
+        assertEq(uint8(vault.getLock(openId).status), uint8(StrandedBridgeVault.LockStatus.Refunded));
+    }
+
+    function test_queueSetTokenCaps_rejectsBadConfig() public {
+        vm.startPrank(owner);
+        vm.expectRevert(RollingWindowCaps.BadCapConfig.selector);
+        vault.queueSetTokenCaps(address(token), 0, 1);
+        vm.expectRevert(RollingWindowCaps.BadCapConfig.selector);
+        vault.queueSetTokenCaps(address(token), 1, 0);
+        vm.expectRevert(RollingWindowCaps.BadCapConfig.selector);
+        vault.queueSetTokenCaps(address(token), 5, 4);
+        vault.queueSetTokenCaps(address(token), 0, 0);
+        vm.stopPrank();
+        (address queuedToken, uint256 perTx, uint256 daily,, bool pending) = vault.pendingCaps();
+        assertTrue(pending);
+        assertEq(queuedToken, address(token));
+        assertEq(perTx, 0);
+        assertEq(daily, 0);
+    }
+
+    function test_roles_ownerAndGuardianStayDisjoint() public {
+        vm.prank(user);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, user));
+        vault.queueWithdrawFinalized(address(token), user, 1);
+
+        vm.prank(owner);
+        vm.expectRevert(StrandedBridgeVault.GuardianMustDifferFromOwner.selector);
+        vault.transferOwnership(guardian);
+        assertEq(vault.pendingOwner(), address(0));
+
+        address alice = makeAddr("alice");
+        vm.prank(owner);
+        vault.transferOwnership(alice);
+        vm.prank(owner);
+        vm.expectRevert(StrandedBridgeVault.GuardianMustDifferFromOwner.selector);
+        vault.queueGuardian(owner);
+        vm.prank(owner);
+        vm.expectRevert(StrandedBridgeVault.GuardianMustDifferFromOwner.selector);
+        vault.queueGuardian(alice);
+
+        address bob = makeAddr("bob");
+        vm.prank(owner);
+        vault.queueGuardian(bob);
+        vm.prank(owner);
+        vault.transferOwnership(bob);
+        vm.warp(block.timestamp + 48 hours);
+        vm.prank(owner);
+        vm.expectRevert(StrandedBridgeVault.GuardianMustDifferFromOwner.selector);
+        vault.executeGuardian();
+        assertEq(vault.guardian(), guardian);
+
+        stdstore.target(address(vault)).sig("pendingOwner()").checked_write(guardian);
+        vm.prank(guardian);
+        vm.expectRevert(StrandedBridgeVault.GuardianMustDifferFromOwner.selector);
+        vault.acceptOwnership();
+        assertEq(vault.owner(), owner);
     }
 
     function test_constructor_revertsOnMainnet() public {
@@ -266,6 +458,25 @@ contract StrandedBridgeVaultTest is HubSigners {
         ticketId = vault.lockRescuedTokens(address(token), amount, ARB, recipient, refundAfter);
     }
 
+    function _finalization(
+        bytes32 ticketId,
+        uint64 expiry
+    ) internal view returns (IThyreosCheckpointVerifier.TicketAttestation memory att) {
+        StrandedBridgeVault.Lock memory lock = vault.getLock(ticketId);
+        att = IThyreosCheckpointVerifier.TicketAttestation({
+            ticketId: ticketId,
+            action: verifier.ACTION_FINALIZE(),
+            sourceChainId: BASE,
+            destChainId: lock.destChainId,
+            token: lock.token,
+            recipient: lock.destRecipient,
+            amount: lock.amount,
+            checkpointHeight: 1,
+            checkpointHash: CP,
+            expiresAt: expiry
+        });
+    }
+
     function _finalize(
         bytes32 ticketId
     ) internal {
@@ -279,7 +490,8 @@ contract StrandedBridgeVaultTest is HubSigners {
             recipient: lock.destRecipient,
             amount: lock.amount,
             checkpointHeight: 1,
-            checkpointHash: CP
+            checkpointHash: CP,
+            expiresAt: uint64(uint256(lock.refundAfter) - vault.SAFETY_MARGIN())
         });
         vault.markTicketFinalized(att, _quorum(verifier.hashTicketAttestation(att)));
     }

@@ -64,4 +64,9 @@ abstract contract HubSigners is Test {
         sigs[1] = _sign(PK7, digest);
         sigs[2] = _sign(PK8, digest);
     }
+
+    /// @dev Far enough ahead for tests that warp a few days and then sign.
+    function _futureExpiry() internal view returns (uint64) {
+        return uint64(block.timestamp + 30 days);
+    }
 }

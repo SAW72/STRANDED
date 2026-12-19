@@ -30,7 +30,7 @@ Contracts:
 
 | Contract | Role |
 | --- | --- |
-| `ThyreosCheckpointVerifier` | 5 hardware attestor addresses, quorum 3, monotonic checkpoint, EIP-712 ECDSA. |
+| `ThyreosCheckpointVerifier` | 5 hardware attestor addresses, quorum 3, append-only checkpoint hashes, EIP-712 ECDSA. |
 | `StrandedBridgeVault` | Source lock, per-token caps, timeout refund, verifier-backed finalization. |
 | `StrandedDestRescueAdapter` | Destination release, replay set, relayer fee, liquidity. |
 
@@ -52,7 +52,8 @@ TicketAttestation(
   address recipient,
   uint256 amount,
   uint64 checkpointHeight,
-  bytes32 checkpointHash
+  bytes32 checkpointHash,
+  uint64 expiresAt
 )
 ```
 
@@ -60,7 +61,17 @@ TicketAttestation(
 
 The EIP-712 domain includes the verifier address and `block.chainid`, so a signature for the Base verifier does not verify on the Arbitrum verifier.
 
-Checkpoints are monotonic. A height below `latestCheckpointHeight` reverts. A different hash at a height that was already recorded reverts. The same hash at the same height is idempotent. Attestors must not sign a later height until in-flight tickets at the current height are submitted, or those tickets will fail the regression check.
+`expiresAt` is a unix timestamp and is the last field of the type string. Both actions fail closed when `expiresAt` is `0` or when `block.timestamp >= expiresAt`. The verifier checks that before quorum and before it records a checkpoint. The destination adapter checks it again before release. The source vault checks it again on finalization, and also requires:
+
+```
+expiresAt <= lock.refundAfter - SAFETY_MARGIN
+```
+
+`SAFETY_MARGIN` is 1 hour. Attestors must put that same bound on the release attestation and on the finalization attestation. A release after expiry reverts, and the user can still `reclaimExpiredLock` once `refundAfter` has passed, because an expired ticket was never finalized. Finalizing after expiry is rejected for the same reason: the destination can no longer pay, so the source lock must stay refundable.
+
+Checkpoints are append-only per height. A different hash at a height that was already recorded reverts (`CheckpointConflict`). The same hash at the same height is idempotent. A height below `latestCheckpointHeight` is accepted and does not decrease `latestCheckpointHeight`. `latestCheckpointHeight` advances only when the new height is strictly greater. An older in-flight ticket therefore still verifies after a later height has been stored. Replay protection is `consumedTickets` on the adapter and `LockStatus` on the vault, not a regression revert.
+
+`verifyTicketAttestation` accepts calls only from the bound `destAdapter`. `verifyFinalizationAttestation` accepts calls only from the bound `bridgeVault`. Until those addresses are set, both entrypoints revert. The verifier is deployed first, so the owner binds each address once with no delay (`bindBridgeVault`, `bindDestAdapter`). A later rotation is `queueBridgeVault` / `queueDestAdapter`, then `execute*` after 48 hours, or `cancel*`. A bind target cannot be the zero address, the owner, the pending owner, the guardian, or an attestor.
 
 ## Fee
 
@@ -77,9 +88,9 @@ The source vault records the same formula in `TicketLocked` for observers and do
 
 ## Caps
 
-Caps are spoke-isolated and per token. A token is allowlisted only when both `perTxCap` and `dailyCap` are non-zero and `perTxCap <= dailyCap`. Zero/zero delists. Initial caps may be set in the constructor. Later changes wait 48 hours.
+Caps are spoke-isolated and per token. A token is allowlisted only when both `perTxCap` and `dailyCap` are non-zero and `perTxCap <= dailyCap`. Zero/zero delists. `(perTxCap == 0) != (dailyCap == 0)` and `perTxCap > dailyCap` revert `BadCapConfig` inside `queueSetTokenCaps` on both the vault and the adapter, before a timelock is queued. Initial caps may be set in the constructor. Later changes wait 48 hours.
 
-The daily cap is a rolling 24-hour window: a charge counts while its timestamp is `>= block.timestamp - 24 hours`. At the exact 24-hour mark it still counts. One second later it drops. A refunded source lock removes its charge if it is still inside the window, so a refund does not keep burning the cap.
+The daily cap is a fixed 24-slot hourly ring. `currentHour = block.timestamp / 1 hours` and the slot is `currentHour % 24`. Each slot stores `(hourIndex, amount)`. Used is the sum of slots whose `hourIndex <= currentHour` and `currentHour - hourIndex < 24`. A write that lands on a stale slot resets that slot to `(currentHour, 0)` before adding. There is no charge list and no prune. A charge can drop as much as 3599 seconds before 24 wall-clock hours, because the window is hour indexes, not exact timestamps. At hour index + 24 the bucket is gone. A refunded source lock subtracts its amount from the lock's hour slot when that hour is still inside the window and the slot still holds that hour, so a refund does not keep burning the cap. `consume` is the only cap check on the write path. `requireRoom` is not called before it.
 
 ## Ticket id and replay
 
@@ -101,11 +112,13 @@ ticketId = keccak256(abi.encode(
 
 `lockedAmount` is the vault's token balance delta, not the requested amount, so a fee-on-transfer token cannot desync the ticket from the tokens held. `nonce` is monotonic per user. A received amount of `0` or greater than the requested amount reverts.
 
-`refundAfter` must sit in `[block.timestamp + 1 hours, block.timestamp + 14 days]`.
+`refundAfter` must sit in `[block.timestamp + 2 hours, block.timestamp + 14 days]`. `MIN_LOCK_DURATION` is 2 hours, which is longer than `SAFETY_MARGIN` (1 hour), so every new lock has room for a live attestation that still expires before the refund.
 
 Destination replay: `consumedTickets[ticketId] = true` is written before either `safeTransfer`. A second `releaseWithAttestation` for that id reverts.
 
-Finalization: `markTicketFinalized(att, signatures)` checks the lock is open and that the attestation binds the lock's token, amount, recipient, and dest chain, then calls `verifyFinalizationAttestation`. Status becomes finalized. A finalized ticket cannot be refunded. The `(ticketId, checkpointHash)` pair alone is not enough to authorize finalization, because it does not carry the signed fields.
+Finalization: `markTicketFinalized(att, signatures)` checks the lock is open and that the attestation binds the lock's token, amount, recipient, and dest chain. It rejects `expiresAt == 0`, `block.timestamp >= expiresAt`, and `expiresAt > refundAfter - SAFETY_MARGIN`, then calls `verifyFinalizationAttestation`. Status becomes finalized and `finalizedBalance[token]` increases by the lock amount. Open locks are not included in that balance. A finalized ticket cannot be refunded. The `(ticketId, checkpointHash)` pair alone is not enough to authorize finalization, because it does not carry the signed fields.
+
+Finalized inventory can leave the vault only through `queueWithdrawFinalized(token, to, amount)`, then `executeWithdrawFinalized(opId)` after 48 hours, or `cancelWithdrawFinalized(opId)`. Queue and cancel are owner-only. Execute is owner-only and `nonReentrant`. `to` must be non-zero, `amount` must be non-zero, and `amount` must be `<= finalizedBalance[token]` both at queue and at execute. Execute decrements `finalizedBalance` before the transfer, and it reverts if the token balance is below `finalizedBalance` (`FinalizedInsolvent`). After a withdrawal the vault's token balance is still at least the sum of open locks for that token, because only the finalized balance is spent. Pause does not block this path, so a pause cannot trap finalized inventory that the owner has already queued.
 
 ## Timeout refund
 
@@ -128,9 +141,12 @@ There is no third-party refund. The user calls it.
 | Attestor rotation (verifier) | Owner | 48 hours |
 | Guardian rotation | Owner | 48 hours |
 | `feeBps`, token caps, verifier pointer | Owner | 48 hours |
+| First `bindBridgeVault` / `bindDestAdapter` | Owner | 0, and only while that address is still unset |
+| Later `queueBridgeVault` / `queueDestAdapter` | Owner | 48 hours |
 | Adapter `queueWithdraw` / `executeWithdraw` | Owner | 48 hours, and `executeWithdraw` is allowed while paused |
+| Vault `queueWithdrawFinalized` / `executeWithdrawFinalized` | Owner | 48 hours, bounded by `finalizedBalance[token]`, allowed while paused |
 
-Guardian and owner are different non-zero addresses. `renounceOwnership` reverts. Guardian cannot unpause, cannot move caps, and cannot withdraw liquidity. Pause is the safe direction, so it is immediate. Unpause and every parameter that loosens policy wait `TIMELOCK_DELAY = 48 hours`. A queued op can be cancelled. A second queue of the same op reverts until the first is executed or cancelled.
+Guardian, owner, and pending owner are disjoint non-zero addresses. On the verifier, attestors are also disjoint from owner, pending owner, and guardian, including a guardian or attestor set that is already queued. `transferOwnership` reverts before a pending owner is stored when the new owner is the guardian (and, on the verifier, when the new owner is an attestor). `acceptOwnership` hits the same check inside `_transferOwnership`. `renounceOwnership` reverts. Guardian cannot unpause, cannot move caps, and cannot withdraw liquidity. Pause is the safe direction, so it is immediate. Unpause and every parameter that loosens policy wait `TIMELOCK_DELAY = 48 hours`. A queued op can be cancelled. A second queue of the same op reverts until the first is executed or cancelled.
 
 `executeWithdraw` stays available while the adapter is paused so a pause is not a trap for liquidity that was already queued, or that the owner queues after the pause and waits out the 48 hours.
 
@@ -142,9 +158,9 @@ Guardian and owner are different non-zero addresses. `renounceOwnership` reverts
 | One or two attestors compromised | Try to reach quorum alone | Quorum is 3 distinct keys from the set of 5. Duplicates revert. |
 | Three attestors compromised | Can sign a bad release within caps | Per-tx cap, rolling daily cap, fee cap, and immediate guardian pause. Rotation of the set waits 48 hours, which is also the window to cancel. |
 | Signature replay on the other spoke | Same bytes submitted on Base and Arb | EIP-712 domain binds chain id and verifier address. ML-DSA context strings bind the product kind. |
-| Checkpoint rollback | Old ticket admitted after a later checkpoint | Height below `latestCheckpointHeight` reverts. Hash conflict at the same height reverts. |
+| Checkpoint rollback | A later hash is overwritten, or an in-flight ticket is bricked | A conflicting hash at a stored height reverts. An older height is accepted and does not lower `latestCheckpointHeight`. Replay is `consumedTickets` and lock status. Verify entrypoints are not permissionless. |
 | Malleable or short ECDSA | Second valid `(r, s, v)` for one signer | OpenZeppelin ECDSA rejects high `s` and length other than 65. |
-| User locks and dest never releases | Funds stuck | `reclaimExpiredLock` after `refundAfter`, once the vault is unpaused. |
+| User locks and dest never releases, or the attestation expires first | Funds stuck | `reclaimExpiredLock` after `refundAfter`, once the vault is unpaused. Expiry is at least `SAFETY_MARGIN` before `refundAfter`, so a release and a reclaim cannot both succeed. |
 | Pause during an incident | User cannot exit until unpause | Fail closed. Unpause itself waits 48 hours. Documented in the deployment runbook. |
 | Owner key | Instant parameter change or instant unpause | Those paths are timelocked. Owner can still pause immediately. |
 | Guardian key | Drains or unpauses | Guardian can only pause. |
@@ -152,6 +168,7 @@ Guardian and owner are different non-zero addresses. `renounceOwnership` reverts
 | Reentrancy on `transfer` / `transferFrom` | Double release or double refund | `nonReentrant`, plus status / `consumedTickets` written before the outbound transfer. |
 | Mainnet deploy or self-bridge | Real funds, or a no-op bridge | Constructor rejects chain id other than `84532` and `421614`. Dest must be the other one of those two. |
 | Admin drains adapter liquidity | Instant withdrawal | 48-hour queued withdrawal. Cancel during the delay. |
+| Admin drains open source locks | Withdrawal of funds that are still refundable | `finalizedBalance` increases only in `markTicketFinalized`. Withdrawals cannot exceed it, and cannot run when the token balance is below it. |
 | GasRescueSwap regression | Edit a contract that must stay empty between txs | File is not modified by this work. |
 
 ## Invariants
@@ -164,14 +181,19 @@ Guardian and owner are different non-zero addresses. `renounceOwnership` reverts
 | No lock to mainnet | Dest `1` is not in the allowlist |
 | Exactly 5 unique non-zero attestors | Constructor and rotation validator |
 | Release and finalization need 3 distinct attestors | `QUORUM = 3`, duplicate and non-attestor reverts |
-| Checkpoint does not move backwards | `CheckpointRegressed`, `CheckpointConflict` |
+| `latestCheckpointHeight` never decreases, and a stored height keeps its hash | Older heights are stored. `CheckpointConflict` on a different hash. No regression revert. |
 | Destination ticket pays at most once | `consumedTickets` set before transfers |
 | Source lock refunds at most once, and only the user, and only after `refundAfter` | `LockStatus` plus `NotLockUser` plus `LockNotExpired` |
 | Finalized lock does not refund | Status is `Finalized` before any later reclaim |
 | Locked amount equals tokens received | Balance delta, revert on 0 or on extra |
 | Pause blocks lock, release, refund, and verify | `whenNotPaused` |
 | Guardian pause does not wait | `pause()` has no timelock |
-| Unpause, fee, caps, attestors, guardian, verifier, liquidity withdraw wait 48 hours | `TimelockNotElapsed` |
+| Release and finalization require `expiresAt != 0` and `block.timestamp < expiresAt` | Verifier, adapter, and vault. Vault also enforces `expiresAt <= refundAfter - SAFETY_MARGIN` |
+| Open locks stay solvent after a finalized withdrawal | `finalizedBalance` is the only spendable source inventory. Token balance must cover it at execute |
+| Owner, pending owner, guardian, and (on the verifier) attestors stay disjoint | `transferOwnership`, `_transferOwnership`, guardian queue and execute, attestor queue and execute |
+| Verify entrypoints are not permissionless | `OnlyDestAdapter`, `OnlyBridgeVault`. First bind is once. Later rotation waits 48 hours |
+| Cap config is rejected at queue time | `BadCapConfig` in `queueSetTokenCaps` on the vault and the adapter |
+| Unpause, fee, caps, attestors, guardian, verifier, spoke rebinding, liquidity withdraw, finalized withdraw wait 48 hours | `TimelockNotElapsed`. The first vault and adapter bind has no delay |
 | Thyreos L1 holds no ERC-20 from this hub | No L1 custody function exists in these contracts |
 | `GasRescueSwap` bytecode in this PR is untouched | File not edited |
 
@@ -182,3 +204,12 @@ Guardian and owner are different non-zero addresses. `renounceOwnership` reverts
 - Wrapping, minting a hub token, or moving inventory onto Thyreos L1.
 - Editing `src/GasRescueSwap.sol`.
 - A broadcast deployment. See `docs/THYREOS_TESTNET_DEPLOYMENT_PLAN.md`.
+
+## Audit bounce fixes
+
+1. `TicketAttestation.expiresAt` is part of the EIP-712 type. Release and finalization revert when it is zero or not strictly in the future. Finalization also reverts when `expiresAt > refundAfter - SAFETY_MARGIN` (1 hour). `MIN_LOCK_DURATION` is 2 hours. An expired ticket can be reclaimed, and release stays impossible after that.
+2. The daily cap is a 24-slot hourly ring (`Bucket { uint64 hourIndex; uint192 amount }`). Used is O(24). Stale slots reset on write. `requireRoom` is not called before `consume`.
+3. An older checkpoint height no longer reverts and does not lower `latestCheckpointHeight`. A conflicting hash at the same height still reverts. `verifyTicketAttestation` is only the bound adapter. `verifyFinalizationAttestation` is only the bound vault. The first bind is owner-only with no delay. A later rotation waits 48 hours and can be cancelled.
+4. `finalizedBalance[token]` increases only when a lock is finalized. Withdrawal of that balance is a 48-hour owner queue, bounded by `finalizedBalance` at queue and at execute. Open locks stay refundable.
+5. `transferOwnership` and `acceptOwnership` revert when the new owner is the guardian, and on the verifier when the new owner is an attestor. Guardian and attestor rotation reject owner and pending owner at queue and at execute.
+6. `queueSetTokenCaps` rejects a half-zero config and `perTxCap > dailyCap` on both spokes before the timelock starts. Zero/zero still delists.

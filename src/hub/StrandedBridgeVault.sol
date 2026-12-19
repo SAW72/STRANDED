@@ -23,6 +23,8 @@ import {RollingWindowCaps} from "./RollingWindowCaps.sol";
 ///      lock is informational (`amount * feeBps / 10_000`). The locked balance
 ///      stays whole until refund or verifier-backed finalization. The
 ///      destination adapter charges the relayer fee on release, once.
+///      A finalized lock's amount is tracked in `finalizedBalance` and can
+///      leave only through a 48-hour owner withdrawal. Open locks stay put.
 ///      Deploy only on Base Sepolia (84532) or Arbitrum Sepolia (421614).
 contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
     using SafeERC20 for IERC20;
@@ -30,7 +32,10 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
 
     uint16 public constant MAX_FEE_BPS = 500;
     uint256 public constant BPS_DENOMINATOR = 10_000;
-    uint256 public constant MIN_LOCK_DURATION = 1 hours;
+    /// @dev Attestation expiry must land at least this far before `refundAfter`.
+    ///      `MIN_LOCK_DURATION` is longer, so a new lock has room for a live attestation.
+    uint256 public constant SAFETY_MARGIN = 1 hours;
+    uint256 public constant MIN_LOCK_DURATION = 2 hours;
     uint256 public constant MAX_LOCK_DURATION = 14 days;
     uint256 public constant TIMELOCK_DELAY = 48 hours;
     uint64 public constant BASE_SEPOLIA_CHAIN_ID = 84_532;
@@ -65,6 +70,14 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
         bool pending;
     }
 
+    struct FinalizedWithdrawal {
+        address token;
+        address to;
+        uint256 amount;
+        uint64 executeAfter;
+        bool pending;
+    }
+
     address public guardian;
     IThyreosCheckpointVerifier public verifier;
     uint16 public feeBps;
@@ -72,6 +85,10 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
     mapping(address user => uint64 nonce) public nonces;
     mapping(bytes32 ticketId => Lock) private _locks;
     mapping(bytes32 ticketId => bytes32 checkpointHash) public finalizedCheckpoints;
+    /// @notice Tokens moved from open locks into finalized status. Open locks are not included.
+    mapping(address token => uint256) public finalizedBalance;
+    mapping(bytes32 opId => FinalizedWithdrawal) public finalizedWithdrawals;
+    uint256 internal finalizedWithdrawalNonce;
 
     RollingWindowCaps.Storage internal _caps;
 
@@ -107,6 +124,11 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
     error LockBindingMismatch();
     error WrongSourceChain(uint64 sourceChainId);
     error AttestationRejected();
+    error AttestationExpired(uint64 expiresAt);
+    error ExpiryBreaksMargin(uint64 expiresAt, uint64 refundAfter);
+    error InsufficientFinalized(address token, uint256 available, uint256 amount);
+    error FinalizedInsolvent(address token, uint256 balance, uint256 finalized);
+    error WithdrawalNotPending(bytes32 opId);
     error LengthMismatch();
     error FeeAboveCap(uint16 feeBps);
     error NotGuardian();
@@ -127,6 +149,11 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
     );
     event TicketFinalized(bytes32 indexed ticketId, bytes32 checkpointHash);
     event LockReclaimed(bytes32 indexed ticketId, address indexed user, address indexed token, uint256 amount);
+    event FinalizedWithdrawQueued(
+        bytes32 indexed opId, address indexed token, address indexed to, uint256 amount, uint64 executeAfter
+    );
+    event FinalizedWithdrawExecuted(bytes32 indexed opId, address indexed token, address indexed to, uint256 amount);
+    event FinalizedWithdrawCancelled(bytes32 indexed opId);
     event FeeQueued(uint16 feeBps, uint64 executeAfter);
     event FeeUpdated(uint16 feeBps);
     event FeeChangeCancelled();
@@ -173,6 +200,22 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
         revert("OwnershipCannotBeRenounced");
     }
 
+    /// @dev Fails before `pendingOwner` is set when `newOwner` is the guardian.
+    function transferOwnership(
+        address newOwner
+    ) public override onlyOwner {
+        _rejectOwnerCandidate(newOwner);
+        super.transferOwnership(newOwner);
+    }
+
+    /// @dev Also covers `acceptOwnership`.
+    function _transferOwnership(
+        address newOwner
+    ) internal override {
+        _rejectOwnerCandidate(newOwner);
+        super._transferOwnership(newOwner);
+    }
+
     function getLock(
         bytes32 ticketId
     ) external view returns (Lock memory) {
@@ -203,6 +246,8 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
     ///      destChainId, destRecipient, nonce, refundAfter))`. `lockedAmount` is the
     ///      balance delta actually received (fee-on-transfer safe). Nonce is monotonic
     ///      per user. Caps must already be non-zero for `token`.
+    ///      `refundAfter` is the recorded refund time. A finalization attestation
+    ///      must satisfy `expiresAt <= refundAfter - SAFETY_MARGIN`.
     function lockRescuedTokens(
         address token,
         uint256 amount,
@@ -216,8 +261,9 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
         if (refundAfter < block.timestamp + MIN_LOCK_DURATION || refundAfter > block.timestamp + MAX_LOCK_DURATION) {
             revert RefundWindow(refundAfter);
         }
-
-        _caps.requireRoom(token, amount);
+        // Allowlist only. Cap math runs once, inside `consume`, on the amount received.
+        RollingWindowCaps.Config memory cfg = _caps.config[token];
+        if (cfg.perTxCap == 0 || cfg.dailyCap == 0) revert RollingWindowCaps.TokenNotAllowlisted(token);
 
         uint64 nonce = nonces[msg.sender];
         nonces[msg.sender] = nonce + 1;
@@ -264,8 +310,11 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
     /// @notice Verifier-backed finalization. A finalized ticket cannot be refunded.
     ///         The two-argument `(ticketId, checkpointHash)` form cannot carry the
     ///         signed fields, so Phase 1 commits finalization only after
-    ///         `verifier.verifyFinalizationAttestation` (3-of-5, monotonic checkpoint).
+    ///         `verifier.verifyFinalizationAttestation` (3-of-5, checkpoint commit).
     ///         The attestation must bind this lock's token, amount, recipient, and dest.
+    ///         Invariant: `att.expiresAt <= lock.refundAfter - SAFETY_MARGIN`, and
+    ///         `att.expiresAt` is non-zero and strictly in the future. That closes
+    ///         the destination release window before this lock can be refunded.
     function markTicketFinalized(
         IThyreosCheckpointVerifier.TicketAttestation calldata att,
         bytes[] calldata signatures
@@ -278,10 +327,17 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
             att.destChainId != lock.destChainId || att.token != lock.token || att.recipient != lock.destRecipient
                 || att.amount != lock.amount || att.checkpointHash == bytes32(0)
         ) revert LockBindingMismatch();
+        if (att.expiresAt == 0 || block.timestamp >= att.expiresAt) revert AttestationExpired(att.expiresAt);
+        if (uint256(lock.refundAfter) <= SAFETY_MARGIN) revert ExpiryBreaksMargin(att.expiresAt, lock.refundAfter);
+        uint64 latestExpiry = lock.refundAfter - uint64(SAFETY_MARGIN);
+        if (att.expiresAt > latestExpiry) revert ExpiryBreaksMargin(att.expiresAt, lock.refundAfter);
 
         if (!verifier.verifyFinalizationAttestation(att, signatures)) revert AttestationRejected();
 
+        uint256 amount = lock.amount;
+        address token = lock.token;
         lock.status = LockStatus.Finalized;
+        finalizedBalance[token] += amount;
         finalizedCheckpoints[att.ticketId] = att.checkpointHash;
         emit TicketFinalized(att.ticketId, att.checkpointHash);
     }
@@ -345,6 +401,7 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
     ) external onlyOwner {
         if (pendingCaps.pending) revert OpAlreadyPending();
         if (token == address(0)) revert ZeroAddress();
+        if ((perTxCap == 0) != (dailyCap == 0) || perTxCap > dailyCap) revert RollingWindowCaps.BadCapConfig();
         pendingCaps = PendingCaps({
             token: token,
             perTxCap: perTxCap,
@@ -405,8 +462,7 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
         address nextGuardian
     ) external onlyOwner {
         if (guardianChangePending) revert OpAlreadyPending();
-        if (nextGuardian == address(0)) revert ZeroAddress();
-        if (nextGuardian == owner()) revert GuardianMustDifferFromOwner();
+        _rejectGuardianCandidate(nextGuardian);
         queuedGuardian = nextGuardian;
         guardianExecuteAfter = uint64(block.timestamp + TIMELOCK_DELAY);
         guardianChangePending = true;
@@ -417,8 +473,7 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
         if (!guardianChangePending) revert NoPendingOp();
         if (block.timestamp < guardianExecuteAfter) revert TimelockNotElapsed(guardianExecuteAfter);
         address nextGuardian = queuedGuardian;
-        if (nextGuardian == address(0)) revert ZeroAddress();
-        if (nextGuardian == owner()) revert GuardianMustDifferFromOwner();
+        _rejectGuardianCandidate(nextGuardian);
         guardianChangePending = false;
         guardianExecuteAfter = 0;
         queuedGuardian = address(0);
@@ -456,6 +511,73 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
         unpausePending = false;
         unpauseExecuteAfter = 0;
         emit UnpauseCancelled();
+    }
+
+    /// @notice Queue a withdrawal of finalized (not open) lock funds. Owner only.
+    ///         `amount` must be `<= finalizedBalance[token]` now and again at execute.
+    function queueWithdrawFinalized(
+        address token,
+        address to,
+        uint256 amount
+    ) external onlyOwner returns (bytes32 opId) {
+        if (token == address(0) || to == address(0)) revert ZeroAddress();
+        if (amount == 0) revert ZeroAmount();
+        if (amount > finalizedBalance[token]) revert InsufficientFinalized(token, finalizedBalance[token], amount);
+
+        opId = keccak256(abi.encode(token, to, amount, finalizedWithdrawalNonce, block.timestamp));
+        finalizedWithdrawalNonce++;
+        if (finalizedWithdrawals[opId].pending) revert OpAlreadyPending();
+
+        uint64 executeAfter = uint64(block.timestamp + TIMELOCK_DELAY);
+        finalizedWithdrawals[opId] =
+            FinalizedWithdrawal({token: token, to: to, amount: amount, executeAfter: executeAfter, pending: true});
+        emit FinalizedWithdrawQueued(opId, token, to, amount, executeAfter);
+    }
+
+    /// @notice Pull `amount` from `finalizedBalance` after the 48-hour delay.
+    ///         Open-lock tokens stay in the vault: the transfer is capped by the
+    ///         finalized balance, and only when the token balance covers that
+    ///         finalized balance. The remainder (open locks, plus any donation)
+    ///         is unchanged.
+    function executeWithdrawFinalized(
+        bytes32 opId
+    ) external onlyOwner nonReentrant {
+        FinalizedWithdrawal memory op = finalizedWithdrawals[opId];
+        if (!op.pending) revert WithdrawalNotPending(opId);
+        if (block.timestamp < op.executeAfter) revert TimelockNotElapsed(op.executeAfter);
+        if (op.to == address(0)) revert ZeroAddress();
+        if (op.amount == 0) revert ZeroAmount();
+
+        uint256 finalized = finalizedBalance[op.token];
+        if (op.amount > finalized) revert InsufficientFinalized(op.token, finalized, op.amount);
+        uint256 bal = IERC20(op.token).balanceOf(address(this));
+        if (bal < finalized) revert FinalizedInsolvent(op.token, bal, finalized);
+
+        delete finalizedWithdrawals[opId];
+        finalizedBalance[op.token] = finalized - op.amount;
+        IERC20(op.token).safeTransfer(op.to, op.amount);
+        emit FinalizedWithdrawExecuted(opId, op.token, op.to, op.amount);
+    }
+
+    function cancelWithdrawFinalized(
+        bytes32 opId
+    ) external onlyOwner {
+        if (!finalizedWithdrawals[opId].pending) revert WithdrawalNotPending(opId);
+        delete finalizedWithdrawals[opId];
+        emit FinalizedWithdrawCancelled(opId);
+    }
+
+    function _rejectOwnerCandidate(
+        address newOwner
+    ) internal view {
+        if (newOwner == guardian) revert GuardianMustDifferFromOwner();
+    }
+
+    function _rejectGuardianCandidate(
+        address nextGuardian
+    ) internal view {
+        if (nextGuardian == address(0)) revert ZeroAddress();
+        if (nextGuardian == owner() || nextGuardian == pendingOwner()) revert GuardianMustDifferFromOwner();
     }
 
     function _requireDest(

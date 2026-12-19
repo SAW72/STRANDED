@@ -10,6 +10,10 @@ interface IThyreosCheckpointVerifier {
     /// @dev EIP-712 struct signed by hardware attestors.
     ///      `action` 1 = release on the destination spoke.
     ///      `action` 2 = finalize the source lock (cannot be refunded).
+    ///      `expiresAt` is a unix timestamp. Both actions fail closed when it
+    ///      is zero or when `block.timestamp >= expiresAt`.
+    ///      On the source vault the same field must also satisfy
+    ///      `expiresAt <= lock.refundAfter - SAFETY_MARGIN`.
     struct TicketAttestation {
         bytes32 ticketId;
         uint8 action;
@@ -20,6 +24,7 @@ interface IThyreosCheckpointVerifier {
         uint256 amount;
         uint64 checkpointHeight;
         bytes32 checkpointHash;
+        uint64 expiresAt;
     }
 
     function ACTION_RELEASE() external view returns (uint8);
@@ -27,7 +32,8 @@ interface IThyreosCheckpointVerifier {
     function QUORUM() external view returns (uint256);
 
     /// @notice Destination-spoke check: `destChainId` must equal `block.chainid`.
-    ///         Reverts unless 3 distinct attestors signed, and commits the checkpoint.
+    ///         Reverts unless 3 distinct attestors signed. The implementation
+    ///         accepts this call only from the bound destination adapter.
     function verifyTicketAttestation(
         TicketAttestation calldata att,
         bytes[] calldata signatures
@@ -35,6 +41,7 @@ interface IThyreosCheckpointVerifier {
 
     /// @notice Source-spoke check: `sourceChainId` must equal `block.chainid`.
     ///         Used to finalize a lock so `reclaimExpiredLock` cannot refund it.
+    ///         The implementation accepts this call only from the bound bridge vault.
     function verifyFinalizationAttestation(
         TicketAttestation calldata att,
         bytes[] calldata signatures

@@ -18,7 +18,13 @@ import {IThyreosCheckpointVerifier} from "./IThyreosCheckpointVerifier.sol";
 ///         On-chain ZK verification of ML-DSA-87 is Phase 2 and is not here.
 ///         Deploy only on Base Sepolia (84532) or Arbitrum Sepolia (421614).
 /// @dev Guardian may `pause()` immediately. Attestor rotation, guardian
-///      rotation, and unpause each wait `TIMELOCK_DELAY` (48 hours).
+///      rotation, spoke binding rotation, and unpause each wait
+///      `TIMELOCK_DELAY` (48 hours). The first `bridgeVault` and `destAdapter`
+///      bindings are owner calls with no delay, because this verifier is
+///      deployed before those contracts exist. Later rotations are timelocked.
+///      `latestCheckpointHeight` is the highest height accepted. An older
+///      height is stored and does not decrease it. Replay protection is the
+///      vault lock status and the adapter `consumedTickets` set.
 contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausable, Ownable2Step {
     uint256 public constant QUORUM = 3;
     uint256 public constant ATTESTOR_COUNT = 5;
@@ -30,10 +36,12 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
     uint8 public constant ACTION_FINALIZE = 2;
 
     bytes32 public constant TICKET_ATTESTATION_TYPEHASH = keccak256(
-        "TicketAttestation(bytes32 ticketId,uint8 action,uint64 sourceChainId,uint64 destChainId,address token,address recipient,uint256 amount,uint64 checkpointHeight,bytes32 checkpointHash)"
+        "TicketAttestation(bytes32 ticketId,uint8 action,uint64 sourceChainId,uint64 destChainId,address token,address recipient,uint256 amount,uint64 checkpointHeight,bytes32 checkpointHash,uint64 expiresAt)"
     );
 
     address public guardian;
+    address public bridgeVault;
+    address public destAdapter;
 
     address[5] public attestors;
     mapping(address attestor => bool) public isAttestor;
@@ -51,12 +59,21 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
     uint64 public guardianExecuteAfter;
     bool public guardianChangePending;
 
+    address public queuedBridgeVault;
+    uint64 public bridgeVaultExecuteAfter;
+    bool public bridgeVaultChangePending;
+
+    address public queuedDestAdapter;
+    uint64 public destAdapterExecuteAfter;
+    bool public destAdapterChangePending;
+
     uint64 public unpauseExecuteAfter;
     bool public unpausePending;
 
     error ChainNotAllowed(uint256 chainId);
     error ZeroAddress();
     error GuardianMustDifferFromOwner();
+    error RolesNotDisjoint(address account);
     error DuplicateAttestor(address attestor);
     error BadQuorum(uint256 got);
     error NotGuardian();
@@ -67,8 +84,12 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
     error BadAction(uint8 action);
     error InvalidAttestation();
     error InvalidCheckpoint();
-    error CheckpointRegressed(uint64 height, uint64 latest);
+    error AttestationExpired(uint64 expiresAt);
     error CheckpointConflict(uint64 height, bytes32 stored, bytes32 got);
+    error OnlyDestAdapter(address caller);
+    error OnlyBridgeVault(address caller);
+    error AlreadyBound();
+    error NotBound();
     error NoPendingOp();
     error TimelockNotElapsed(uint64 executeAfter);
     error OpAlreadyPending();
@@ -83,6 +104,14 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
     event GuardianChangeQueued(address indexed nextGuardian, uint64 executeAfter);
     event GuardianChangeExecuted(address indexed newGuardian);
     event GuardianChangeCancelled();
+    event BridgeVaultBound(address indexed bridgeVault);
+    event BridgeVaultQueued(address indexed nextVault, uint64 executeAfter);
+    event BridgeVaultUpdated(address indexed bridgeVault);
+    event BridgeVaultChangeCancelled();
+    event DestAdapterBound(address indexed destAdapter);
+    event DestAdapterQueued(address indexed nextAdapter, uint64 executeAfter);
+    event DestAdapterUpdated(address indexed destAdapter);
+    event DestAdapterChangeCancelled();
     event CheckpointAccepted(uint64 indexed height, bytes32 checkpointHash);
     event TicketAttestationVerified(bytes32 indexed ticketId, uint8 indexed action, bytes32 checkpointHash);
 
@@ -104,10 +133,46 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
         revert("OwnershipCannotBeRenounced");
     }
 
+    /// @dev Fails before `pendingOwner` is set when `newOwner` is the guardian or an attestor.
+    function transferOwnership(
+        address newOwner
+    ) public override onlyOwner {
+        _rejectOwnerCandidate(newOwner);
+        super.transferOwnership(newOwner);
+    }
+
+    /// @dev Also covers `acceptOwnership`, which calls this with the pending owner.
+    function _transferOwnership(
+        address newOwner
+    ) internal override {
+        _rejectOwnerCandidate(newOwner);
+        super._transferOwnership(newOwner);
+    }
+
     /// @notice Immediate pause. Guardian or owner. Unpause is timelocked.
     function pause() external {
         if (msg.sender != guardian && msg.sender != owner()) revert NotGuardian();
         _pause();
+    }
+
+    /// @notice One-time owner bind. Zero delay. Reverts once `bridgeVault` is set.
+    function bindBridgeVault(
+        address vault_
+    ) external onlyOwner {
+        if (bridgeVault != address(0)) revert AlreadyBound();
+        _rejectBindTarget(vault_);
+        bridgeVault = vault_;
+        emit BridgeVaultBound(vault_);
+    }
+
+    /// @notice One-time owner bind. Zero delay. Reverts once `destAdapter` is set.
+    function bindDestAdapter(
+        address adapter
+    ) external onlyOwner {
+        if (destAdapter != address(0)) revert AlreadyBound();
+        _rejectBindTarget(adapter);
+        destAdapter = adapter;
+        emit DestAdapterBound(adapter);
     }
 
     /// @inheritdoc IThyreosCheckpointVerifier
@@ -115,6 +180,7 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
         TicketAttestation calldata att,
         bytes[] calldata signatures
     ) external whenNotPaused returns (bool) {
+        if (msg.sender != destAdapter) revert OnlyDestAdapter(msg.sender);
         _verify(att, signatures, false);
         return true;
     }
@@ -124,6 +190,7 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
         TicketAttestation calldata att,
         bytes[] calldata signatures
     ) external whenNotPaused returns (bool) {
+        if (msg.sender != bridgeVault) revert OnlyBridgeVault(msg.sender);
         _verify(att, signatures, true);
         return true;
     }
@@ -198,8 +265,7 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
         address nextGuardian
     ) external onlyOwner {
         if (guardianChangePending) revert OpAlreadyPending();
-        if (nextGuardian == address(0)) revert ZeroAddress();
-        if (nextGuardian == owner()) revert GuardianMustDifferFromOwner();
+        _rejectGuardianCandidate(nextGuardian);
         queuedGuardian = nextGuardian;
         guardianExecuteAfter = uint64(block.timestamp + TIMELOCK_DELAY);
         guardianChangePending = true;
@@ -210,8 +276,7 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
         if (!guardianChangePending) revert NoPendingOp();
         if (block.timestamp < guardianExecuteAfter) revert TimelockNotElapsed(guardianExecuteAfter);
         address nextGuardian = queuedGuardian;
-        if (nextGuardian == address(0)) revert ZeroAddress();
-        if (nextGuardian == owner()) revert GuardianMustDifferFromOwner();
+        _rejectGuardianCandidate(nextGuardian);
         guardianChangePending = false;
         guardianExecuteAfter = 0;
         queuedGuardian = address(0);
@@ -227,6 +292,70 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
         emit GuardianChangeCancelled();
     }
 
+    function queueBridgeVault(
+        address nextVault
+    ) external onlyOwner {
+        if (bridgeVault == address(0)) revert NotBound();
+        if (bridgeVaultChangePending) revert OpAlreadyPending();
+        _rejectBindTarget(nextVault);
+        queuedBridgeVault = nextVault;
+        bridgeVaultExecuteAfter = uint64(block.timestamp + TIMELOCK_DELAY);
+        bridgeVaultChangePending = true;
+        emit BridgeVaultQueued(nextVault, bridgeVaultExecuteAfter);
+    }
+
+    function executeBridgeVault() external onlyOwner {
+        if (!bridgeVaultChangePending) revert NoPendingOp();
+        if (block.timestamp < bridgeVaultExecuteAfter) revert TimelockNotElapsed(bridgeVaultExecuteAfter);
+        address nextVault = queuedBridgeVault;
+        _rejectBindTarget(nextVault);
+        bridgeVaultChangePending = false;
+        bridgeVaultExecuteAfter = 0;
+        queuedBridgeVault = address(0);
+        bridgeVault = nextVault;
+        emit BridgeVaultUpdated(nextVault);
+    }
+
+    function cancelBridgeVault() external onlyOwner {
+        if (!bridgeVaultChangePending) revert NoPendingOp();
+        bridgeVaultChangePending = false;
+        bridgeVaultExecuteAfter = 0;
+        queuedBridgeVault = address(0);
+        emit BridgeVaultChangeCancelled();
+    }
+
+    function queueDestAdapter(
+        address nextAdapter
+    ) external onlyOwner {
+        if (destAdapter == address(0)) revert NotBound();
+        if (destAdapterChangePending) revert OpAlreadyPending();
+        _rejectBindTarget(nextAdapter);
+        queuedDestAdapter = nextAdapter;
+        destAdapterExecuteAfter = uint64(block.timestamp + TIMELOCK_DELAY);
+        destAdapterChangePending = true;
+        emit DestAdapterQueued(nextAdapter, destAdapterExecuteAfter);
+    }
+
+    function executeDestAdapter() external onlyOwner {
+        if (!destAdapterChangePending) revert NoPendingOp();
+        if (block.timestamp < destAdapterExecuteAfter) revert TimelockNotElapsed(destAdapterExecuteAfter);
+        address nextAdapter = queuedDestAdapter;
+        _rejectBindTarget(nextAdapter);
+        destAdapterChangePending = false;
+        destAdapterExecuteAfter = 0;
+        queuedDestAdapter = address(0);
+        destAdapter = nextAdapter;
+        emit DestAdapterUpdated(nextAdapter);
+    }
+
+    function cancelDestAdapter() external onlyOwner {
+        if (!destAdapterChangePending) revert NoPendingOp();
+        destAdapterChangePending = false;
+        destAdapterExecuteAfter = 0;
+        queuedDestAdapter = address(0);
+        emit DestAdapterChangeCancelled();
+    }
+
     function _verify(
         TicketAttestation calldata att,
         bytes[] calldata signatures,
@@ -236,6 +365,10 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
             revert InvalidAttestation();
         }
         if (att.checkpointHash == bytes32(0)) revert InvalidCheckpoint();
+        // Both actions fail closed on a missing or elapsed expiry. Finalizing
+        // after expiry would trap the source lock: the destination can no
+        // longer release, and a finalized lock cannot be reclaimed.
+        if (att.expiresAt == 0 || block.timestamp >= att.expiresAt) revert AttestationExpired(att.expiresAt);
 
         if (finalization) {
             if (att.action != ACTION_FINALIZE) revert BadAction(att.action);
@@ -272,13 +405,13 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
         }
     }
 
+    /// @dev Records `checkpointHash` the first time `height` is seen.
+    ///      A different hash at that height reverts. `latestCheckpointHeight`
+    ///      moves only upward, so an older in-flight ticket still verifies.
     function _commitCheckpoint(
         uint64 height,
         bytes32 checkpointHash
     ) internal {
-        if (hasCheckpoint && height < latestCheckpointHeight) {
-            revert CheckpointRegressed(height, latestCheckpointHeight);
-        }
         if (checkpointRecorded[height]) {
             bytes32 stored = checkpointHashes[height];
             if (stored != checkpointHash) revert CheckpointConflict(height, stored, checkpointHash);
@@ -287,10 +420,10 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
             checkpointRecorded[height] = true;
             emit CheckpointAccepted(height, checkpointHash);
         }
-        if (!hasCheckpoint || height > latestCheckpointHeight) {
+        if (height > latestCheckpointHeight) {
             latestCheckpointHeight = height;
-            hasCheckpoint = true;
         }
+        hasCheckpoint = true;
     }
 
     function _setAttestors(
@@ -311,13 +444,48 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
 
     function _validateAttestors(
         address[5] memory nextAttestors
-    ) internal pure {
+    ) internal view {
+        address currentOwner = owner();
+        address pending = pendingOwner();
         for (uint256 i = 0; i < ATTESTOR_COUNT; i++) {
             address candidate = nextAttestors[i];
             if (candidate == address(0)) revert ZeroAddress();
+            if (candidate == currentOwner || candidate == pending || candidate == guardian) {
+                revert RolesNotDisjoint(candidate);
+            }
+            if (guardianChangePending && candidate == queuedGuardian) revert RolesNotDisjoint(candidate);
             for (uint256 j = 0; j < i; j++) {
                 if (nextAttestors[j] == candidate) revert DuplicateAttestor(candidate);
             }
+        }
+    }
+
+    function _rejectOwnerCandidate(
+        address newOwner
+    ) internal view {
+        if (newOwner == guardian) revert GuardianMustDifferFromOwner();
+        if (isAttestor[newOwner]) revert RolesNotDisjoint(newOwner);
+    }
+
+    function _rejectGuardianCandidate(
+        address nextGuardian
+    ) internal view {
+        if (nextGuardian == address(0)) revert ZeroAddress();
+        if (nextGuardian == owner() || nextGuardian == pendingOwner()) revert GuardianMustDifferFromOwner();
+        if (isAttestor[nextGuardian]) revert RolesNotDisjoint(nextGuardian);
+        if (attestorRotationPending) {
+            for (uint256 i = 0; i < ATTESTOR_COUNT; i++) {
+                if (_queuedAttestors[i] == nextGuardian) revert RolesNotDisjoint(nextGuardian);
+            }
+        }
+    }
+
+    function _rejectBindTarget(
+        address account
+    ) internal view {
+        if (account == address(0)) revert ZeroAddress();
+        if (account == owner() || account == pendingOwner() || account == guardian || isAttestor[account]) {
+            revert RolesNotDisjoint(account);
         }
     }
 
@@ -335,7 +503,8 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
                 att.recipient,
                 att.amount,
                 att.checkpointHeight,
-                att.checkpointHash
+                att.checkpointHash,
+                att.expiresAt
             )
         );
     }

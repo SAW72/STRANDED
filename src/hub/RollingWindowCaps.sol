@@ -2,16 +2,18 @@
 pragma solidity ^0.8.24;
 
 /// @title RollingWindowCaps
-/// @notice Spoke-isolated per-token per-tx cap and 24-hour rolling window cap.
-///         A charge counts while `timestamp >= block.timestamp - 24 hours`.
-///         At the exact 24-hour boundary the charge is still inside the window.
-///         One second later it drops. This is a rolling window, not a UTC tumbling day.
+/// @notice Spoke-isolated per-token per-tx cap and a 24-hour cap stored in a
+///         fixed 24-slot hourly ring buffer. Slot `hourIndex % 24` holds the
+///         total charged during that hour. A bucket counts while
+///         `bucket.hourIndex <= currentHour` and `currentHour - bucket.hourIndex < 24`.
+///         At hour index + 24 the bucket drops out. Gas is O(24): no list and no prune.
 library RollingWindowCaps {
-    uint256 internal constant WINDOW = 24 hours;
+    uint256 internal constant HOUR = 1 hours;
+    uint64 internal constant WINDOW_HOURS = 24;
 
-    struct Charge {
-        uint64 timestamp;
-        uint256 amount;
+    struct Bucket {
+        uint64 hourIndex;
+        uint192 amount;
     }
 
     struct Config {
@@ -21,13 +23,14 @@ library RollingWindowCaps {
 
     struct Storage {
         mapping(address token => Config) config;
-        mapping(address token => Charge[]) charges;
+        mapping(address token => Bucket[24]) buckets;
     }
 
     error BadCapConfig();
     error TokenNotAllowlisted(address token);
     error PerTxCapExceeded(address token, uint256 amount, uint256 cap);
     error DailyCapExceeded(address token, uint256 used, uint256 amount, uint256 cap);
+    error CapOverflow();
 
     /// @dev `perTxCap == 0` and `dailyCap == 0` delists the token.
     ///      Any other zero, or `perTxCap > dailyCap`, reverts.
@@ -43,28 +46,25 @@ library RollingWindowCaps {
         self.config[token] = Config({perTxCap: perTxCap, dailyCap: dailyCap});
     }
 
-    function requireRoom(
-        Storage storage self,
-        address token,
-        uint256 amount
-    ) internal view {
-        (uint256 perTxCap, uint256 dailyCap, uint256 used) = _room(self, token, amount);
-        if (amount > perTxCap) revert PerTxCapExceeded(token, amount, perTxCap);
-        if (used > dailyCap - amount) revert DailyCapExceeded(token, used, amount, dailyCap);
-    }
-
     function consume(
         Storage storage self,
         address token,
         uint256 amount
     ) internal {
-        requireRoom(self, token, amount);
-        _prune(self, token);
-        self.charges[token].push(Charge({timestamp: uint64(block.timestamp), amount: amount}));
+        Config memory cfg = self.config[token];
+        if (amount == 0 || cfg.perTxCap == 0 || cfg.dailyCap == 0) revert TokenNotAllowlisted(token);
+        if (amount > cfg.perTxCap) revert PerTxCapExceeded(token, amount, cfg.perTxCap);
+
+        uint64 currentHour = _currentHour();
+        uint256 used = _sum(self, token, currentHour);
+        if (amount > cfg.dailyCap || used > cfg.dailyCap - amount) {
+            revert DailyCapExceeded(token, used, amount, cfg.dailyCap);
+        }
+        _add(self, token, currentHour, amount);
     }
 
-    /// @dev Drops one matching in-window charge when a source lock is refunded,
-    ///      so a refunded lock does not keep consuming the daily cap.
+    /// @dev Returns a refunded source lock's charge to the cap when that lock's
+    ///      hour is still inside the window and the slot still belongs to it.
     function release(
         Storage storage self,
         address token,
@@ -72,65 +72,55 @@ library RollingWindowCaps {
         uint64 lockedAt
     ) internal {
         if (amount == 0) return;
-        if (block.timestamp > WINDOW && uint256(lockedAt) + WINDOW <= block.timestamp) return;
-        Charge[] storage list = self.charges[token];
-        uint256 len = list.length;
-        for (uint256 i = len; i > 0; i--) {
-            uint256 idx = i - 1;
-            if (list[idx].timestamp == lockedAt && list[idx].amount == amount) {
-                uint256 last = len - 1;
-                if (idx != last) list[idx] = list[last];
-                list.pop();
-                return;
-            }
-        }
+        uint64 lockedHour = uint64(uint256(lockedAt) / HOUR);
+        uint64 currentHour = _currentHour();
+        if (lockedHour > currentHour || currentHour - lockedHour >= WINDOW_HOURS) return;
+
+        Bucket storage bucket = self.buckets[token][uint256(lockedHour) % WINDOW_HOURS];
+        if (bucket.hourIndex != lockedHour) return;
+        uint256 stored = uint256(bucket.amount);
+        if (stored < amount) revert CapOverflow();
+        bucket.amount = uint192(stored - amount);
     }
 
     function previewUsed(
         Storage storage self,
         address token
-    ) internal view returns (uint256 used) {
-        Charge[] storage list = self.charges[token];
-        uint256 cutoff = _cutoff();
-        uint256 len = list.length;
-        for (uint256 i = 0; i < len; i++) {
-            if (uint256(list[i].timestamp) >= cutoff) used += list[i].amount;
-        }
+    ) internal view returns (uint256) {
+        return _sum(self, token, _currentHour());
     }
 
-    function _room(
+    function _add(
         Storage storage self,
         address token,
+        uint64 currentHour,
         uint256 amount
-    ) private view returns (uint256 perTxCap, uint256 dailyCap, uint256 used) {
-        Config memory cfg = self.config[token];
-        if (amount == 0 || cfg.perTxCap == 0 || cfg.dailyCap == 0) revert TokenNotAllowlisted(token);
-        if (amount > cfg.dailyCap) revert DailyCapExceeded(token, previewUsed(self, token), amount, cfg.dailyCap);
-        return (cfg.perTxCap, cfg.dailyCap, previewUsed(self, token));
+    ) private {
+        Bucket storage bucket = self.buckets[token][uint256(currentHour) % WINDOW_HOURS];
+        if (bucket.hourIndex != currentHour) {
+            bucket.hourIndex = currentHour;
+            bucket.amount = 0;
+        }
+        uint256 next = uint256(bucket.amount) + amount;
+        if (next > type(uint192).max) revert CapOverflow();
+        bucket.amount = uint192(next);
     }
 
-    function _prune(
+    function _sum(
         Storage storage self,
-        address token
-    ) private returns (uint256 used) {
-        Charge[] storage list = self.charges[token];
-        uint256 cutoff = _cutoff();
-        uint256 write;
-        uint256 len = list.length;
-        for (uint256 i = 0; i < len; i++) {
-            if (uint256(list[i].timestamp) >= cutoff) {
-                if (write != i) list[write] = list[i];
-                used += list[write].amount;
-                write++;
+        address token,
+        uint64 currentHour
+    ) private view returns (uint256 used) {
+        for (uint256 i = 0; i < WINDOW_HOURS; i++) {
+            Bucket storage bucket = self.buckets[token][i];
+            uint64 hourIndex = bucket.hourIndex;
+            if (hourIndex <= currentHour && currentHour - hourIndex < WINDOW_HOURS) {
+                used += uint256(bucket.amount);
             }
         }
-        while (list.length > write) {
-            list.pop();
-        }
     }
 
-    function _cutoff() private view returns (uint256) {
-        if (block.timestamp <= WINDOW) return 0;
-        return block.timestamp - WINDOW;
+    function _currentHour() private view returns (uint64) {
+        return uint64(block.timestamp / HOUR);
     }
 }
