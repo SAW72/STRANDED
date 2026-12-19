@@ -158,7 +158,7 @@ Use Base as source (`84532`) and Arbitrum as dest (`421614`) for the first direc
 3. **Cap.** `lockRescuedTokens` or `releaseWithAttestation` with `amount = perTxCap + 1` reverts. Two locks that each fit `perTxCap` but whose sum exceeds `dailyCap` inside 24 hours: the second reverts.
 4. **Pause.** Guardian calls `pause()` on the vault (and on the adapter and verifier). The same block, `lockRescuedTokens`, `reclaimExpiredLock`, and `releaseWithAttestation` revert. `paused()` is true. No 48-hour wait for the pause itself.
 
-Finalizing the source lock (so the timeout refund is no longer available) is `markTicketFinalized` with `action = 2` and a 3-of-5 signature whose `sourceChainId` is the vault's chain. `expiresAt` must be non-zero and `<= refundAfter - 1 hours`. Finalization can succeed after `expiresAt` while the lock is open and before `refundAfter`. Do that only after the dest release is accepted. A finalized ticket must revert on `reclaimExpiredLock`. `finalizedBalance(token)` increases by the locked amount. Moving those tokens out is `queueWithdrawFinalized`, 48 hours, then `executeWithdrawFinalized`. That path cannot spend open-lock funds.
+Finalizing the source lock (so the timeout refund is no longer available) is `markTicketFinalized` with `action = 2` and a 3-of-5 signature whose `sourceChainId` is the vault's chain. `expiresAt` must be non-zero and `<= refundAfter - 1 hours`. Finalization requires `block.timestamp < lock.refundAfter` and succeeds throughout `[expiresAt, refundAfter)` while the lock is open. At `refundAfter` and after, finalization reverts and the user can reclaim the open lock. Do that only after the dest release is accepted. A finalized ticket must revert on `reclaimExpiredLock`. `finalizedBalance(token)` increases by the locked amount. Moving those tokens out is `queueWithdrawFinalized`, 48 hours, then `executeWithdrawFinalized`. That path cannot spend open-lock funds.
 
 ## Rollback and kill switch
 
@@ -181,7 +181,7 @@ Pause is fail-closed. Users cannot withdraw a live lock until the vault is unpau
 
 ## Audit bounce fixes
 
-1. Release and finalization attestations carry `expiresAt`. Release fails closed when `expiresAt == 0` or `block.timestamp >= expiresAt`. Finalization fails closed only when `expiresAt == 0`, and requires `expiresAt <= refundAfter - 1 hours`, so finalization can succeed after `expiresAt` while the lock is open and before `refundAfter`. The lock window starts at 2 hours.
+1. Release and finalization attestations carry `expiresAt`. Release fails closed when `expiresAt == 0` or `block.timestamp >= expiresAt`. Finalization fails closed only when `expiresAt == 0`, and requires `expiresAt <= refundAfter - 1 hours` and `block.timestamp < lock.refundAfter`, so finalization succeeds throughout `[expiresAt, refundAfter)` while the lock is open. From `refundAfter` onward an open lock can be reclaimed, and finalization is impossible. The lock window starts at 2 hours.
 2. Daily caps are a 24-slot hourly ring. Cap math is O(24). `queueSetTokenCaps` rejects a bad config before the timelock.
 3. Deploy order is verifier, vault, adapter, then one owner bind of `bridgeVault` and `destAdapter`. A later spoke change waits 48 hours. Older checkpoint heights do not brick in-flight tickets. Only the bound adapter and the bound vault can verify.
 4. Finalized source inventory is `finalizedBalance`. Withdrawal is a separate 48-hour queue and cannot touch open locks.

@@ -173,6 +173,90 @@ contract TicketExpiryTest is HubSigners {
         assertEq(token.balanceOf(address(vault)), AMOUNT);
     }
 
+    function test_finalization_succeedsUntilRefundAfter_revertsAtAndAfterRefundAfter() public {
+        uint256 start = 1_700_000_000;
+        vm.warp(start);
+        address owner = makeAddr("owner");
+        address guardian = makeAddr("guardian");
+        address user = makeAddr("user");
+        address recipient = makeAddr("recipient");
+        MockERC20 token = new MockERC20("Mock", "M");
+
+        vm.chainId(BASE);
+        ThyreosCheckpointVerifier sourceVerifier = new ThyreosCheckpointVerifier(owner, guardian, _attestors());
+        address[] memory tokens = new address[](1);
+        uint256[] memory perTx = new uint256[](1);
+        uint256[] memory daily = new uint256[](1);
+        tokens[0] = address(token);
+        perTx[0] = AMOUNT;
+        daily[0] = AMOUNT * 4;
+        StrandedBridgeVault vault =
+            new StrandedBridgeVault(owner, guardian, address(sourceVerifier), 0, tokens, perTx, daily);
+        vm.prank(owner);
+        sourceVerifier.bindBridgeVault(address(vault));
+
+        token.mint(user, AMOUNT * 4);
+        vm.startPrank(user);
+        token.approve(address(vault), AMOUNT * 4);
+        uint64 refundAfter = uint64(start + 4 hours);
+        uint64 expiry = uint64(uint256(refundAfter) - vault.SAFETY_MARGIN());
+        bytes32 afterExpiryId = vault.lockRescuedTokens(address(token), AMOUNT, ARB, recipient, refundAfter);
+        bytes32 lastSecondId = vault.lockRescuedTokens(address(token), AMOUNT, ARB, recipient, refundAfter);
+        bytes32 atRefundId = vault.lockRescuedTokens(address(token), AMOUNT, ARB, recipient, refundAfter);
+        bytes32 afterRefundId = vault.lockRescuedTokens(address(token), AMOUNT, ARB, recipient, refundAfter);
+        vm.stopPrank();
+
+        IThyreosCheckpointVerifier.TicketAttestation memory afterExpiryAtt =
+            _finalizationAtt(afterExpiryId, address(token), recipient, expiry);
+        bytes[] memory afterExpirySigs = _quorum(sourceVerifier.hashTicketAttestation(afterExpiryAtt));
+        vm.warp(uint256(expiry) + 10 minutes);
+        vault.markTicketFinalized(afterExpiryAtt, afterExpirySigs);
+        assertEq(uint8(vault.getLock(afterExpiryId).status), uint8(StrandedBridgeVault.LockStatus.Finalized));
+
+        IThyreosCheckpointVerifier.TicketAttestation memory lastSecondAtt =
+            _finalizationAtt(lastSecondId, address(token), recipient, expiry);
+        bytes[] memory lastSecondSigs = _quorum(sourceVerifier.hashTicketAttestation(lastSecondAtt));
+        vm.warp(uint256(refundAfter) - 1);
+        vault.markTicketFinalized(lastSecondAtt, lastSecondSigs);
+        assertEq(uint8(vault.getLock(lastSecondId).status), uint8(StrandedBridgeVault.LockStatus.Finalized));
+
+        IThyreosCheckpointVerifier.TicketAttestation memory atRefundAtt =
+            _finalizationAtt(atRefundId, address(token), recipient, expiry);
+        bytes[] memory atRefundSigs = _quorum(sourceVerifier.hashTicketAttestation(atRefundAtt));
+        vm.warp(refundAfter);
+        vm.expectRevert(abi.encodeWithSelector(StrandedBridgeVault.LockRefundWindowReached.selector, refundAfter));
+        vault.markTicketFinalized(atRefundAtt, atRefundSigs);
+        assertEq(uint8(vault.getLock(atRefundId).status), uint8(StrandedBridgeVault.LockStatus.Open));
+
+        IThyreosCheckpointVerifier.TicketAttestation memory afterRefundAtt =
+            _finalizationAtt(afterRefundId, address(token), recipient, expiry);
+        bytes[] memory afterRefundSigs = _quorum(sourceVerifier.hashTicketAttestation(afterRefundAtt));
+        vm.warp(uint256(refundAfter) + 1);
+        vm.expectRevert(abi.encodeWithSelector(StrandedBridgeVault.LockRefundWindowReached.selector, refundAfter));
+        vault.markTicketFinalized(afterRefundAtt, afterRefundSigs);
+        assertEq(uint8(vault.getLock(afterRefundId).status), uint8(StrandedBridgeVault.LockStatus.Open));
+    }
+
+    function _finalizationAtt(
+        bytes32 ticketId,
+        address token,
+        address recipient,
+        uint64 expiry
+    ) internal pure returns (IThyreosCheckpointVerifier.TicketAttestation memory att) {
+        att = IThyreosCheckpointVerifier.TicketAttestation({
+            ticketId: ticketId,
+            action: 2,
+            sourceChainId: BASE,
+            destChainId: ARB,
+            token: token,
+            recipient: recipient,
+            amount: AMOUNT,
+            checkpointHeight: 1,
+            checkpointHash: CP,
+            expiresAt: expiry
+        });
+    }
+
     function _vault(
         address owner,
         address guardian,

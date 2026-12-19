@@ -120,6 +120,7 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
     error LockNotOpen(bytes32 ticketId);
     error NotLockUser(address caller);
     error LockNotExpired(bytes32 ticketId, uint64 refundAfter);
+    error LockRefundWindowReached(uint64 refundAfter);
     error BadAction(uint8 action);
     error LockBindingMismatch();
     error WrongSourceChain(uint64 sourceChainId);
@@ -313,17 +314,18 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
     ///         `verifier.verifyFinalizationAttestation` (3-of-5, checkpoint commit).
     ///         The attestation must bind this lock's token, amount, recipient, and dest.
     ///         Invariant: `att.expiresAt <= lock.refundAfter - SAFETY_MARGIN`, and
-    ///         `att.expiresAt` is non-zero. Finalization may succeed after
-    ///         `expiresAt` while the lock is open and before `refundAfter`.
-    ///         That closes the destination release window before this lock can
-    ///         be refunded, and still lets a ticket already paid out on the
-    ///         destination be finalized on the source.
+    ///         `att.expiresAt` is non-zero. Requires `block.timestamp < lock.refundAfter`.
+    ///         Finalization may succeed throughout `[expiresAt, refundAfter)` while
+    ///         the lock is open. That closes the destination release window before
+    ///         this lock can be refunded, and still lets a ticket already paid out
+    ///         on the destination be finalized on the source until `refundAfter`.
     function markTicketFinalized(
         IThyreosCheckpointVerifier.TicketAttestation calldata att,
         bytes[] calldata signatures
     ) external whenNotPaused nonReentrant {
         Lock storage lock = _locks[att.ticketId];
         if (lock.status != LockStatus.Open) revert LockNotOpen(att.ticketId);
+        if (block.timestamp >= lock.refundAfter) revert LockRefundWindowReached(lock.refundAfter);
         if (att.action != ACTION_FINALIZE) revert BadAction(att.action);
         if (att.sourceChainId != uint64(block.chainid)) revert WrongSourceChain(att.sourceChainId);
         if (
