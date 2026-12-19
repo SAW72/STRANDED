@@ -241,7 +241,7 @@ contract StrandedBridgeVaultTest is HubSigners {
         assertEq(feeToken.balanceOf(address(feeVault)), 9900);
     }
 
-    function test_finalization_revertsWhenExpiryBreaksMarginOrIsElapsed() public {
+    function test_finalization_revertsWhenExpiryBreaksMarginOrIsZero_succeedsAfterExpiry() public {
         uint64 refundAfter = uint64(block.timestamp + 4 hours);
         bytes32 ticketId = _lock(AMOUNT, refundAfter);
         uint64 latest = uint64(uint256(refundAfter) - vault.SAFETY_MARGIN());
@@ -263,12 +263,20 @@ contract StrandedBridgeVaultTest is HubSigners {
         _finalize(other);
         assertEq(vault.finalizedBalance(address(token)), 100_000);
 
+        bytes32 afterExpiry = _lock(100_000, refundAfter);
+
         IThyreosCheckpointVerifier.TicketAttestation memory atExpiry = _finalization(ticketId, latest);
         bytes[] memory atExpirySigs = _quorum(verifier.hashTicketAttestation(atExpiry));
         vm.warp(latest);
-        vm.expectRevert(abi.encodeWithSelector(StrandedBridgeVault.AttestationExpired.selector, latest));
         vault.markTicketFinalized(atExpiry, atExpirySigs);
-        assertEq(uint8(vault.getLock(ticketId).status), uint8(StrandedBridgeVault.LockStatus.Open));
+        assertEq(uint8(vault.getLock(ticketId).status), uint8(StrandedBridgeVault.LockStatus.Finalized));
+
+        IThyreosCheckpointVerifier.TicketAttestation memory pastExpiry = _finalization(afterExpiry, latest);
+        bytes[] memory pastExpirySigs = _quorum(verifier.hashTicketAttestation(pastExpiry));
+        vm.warp(uint256(latest) + 10 minutes);
+        vault.markTicketFinalized(pastExpiry, pastExpirySigs);
+        assertEq(uint8(vault.getLock(afterExpiry).status), uint8(StrandedBridgeVault.LockStatus.Finalized));
+        assertTrue(block.timestamp < refundAfter);
     }
 
     function test_finalizedBalance_tracksFinalizedOnly() public {

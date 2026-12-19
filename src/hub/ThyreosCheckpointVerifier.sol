@@ -365,10 +365,15 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
             revert InvalidAttestation();
         }
         if (att.checkpointHash == bytes32(0)) revert InvalidCheckpoint();
-        // Both actions fail closed on a missing or elapsed expiry. Finalizing
-        // after expiry would trap the source lock: the destination can no
-        // longer release, and a finalized lock cannot be reclaimed.
-        if (att.expiresAt == 0 || block.timestamp >= att.expiresAt) revert AttestationExpired(att.expiresAt);
+        // Release fails closed on a missing or elapsed expiry. Finalization
+        // fails closed only when expiresAt is zero, so a ticket released on
+        // the destination before expiry can still be finalized on the source
+        // before refundAfter.
+        if (finalization) {
+            if (att.expiresAt == 0) revert AttestationExpired(att.expiresAt);
+        } else if (att.expiresAt == 0 || block.timestamp >= att.expiresAt) {
+            revert AttestationExpired(att.expiresAt);
+        }
 
         if (finalization) {
             if (att.action != ACTION_FINALIZE) revert BadAction(att.action);

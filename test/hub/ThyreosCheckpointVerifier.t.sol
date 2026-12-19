@@ -317,6 +317,14 @@ contract ThyreosCheckpointVerifierTest is HubSigners {
         bytes[] memory finSigs = _quorum(verifier.hashTicketAttestation(fin));
         vm.expectRevert(abi.encodeWithSelector(ThyreosCheckpointVerifier.AttestationExpired.selector, uint64(0)));
         verifier.verifyFinalizationAttestation(fin, finSigs);
+
+        fin.ticketId = keccak256("fin-past-expiry");
+        fin.checkpointHeight = 9;
+        fin.checkpointHash = keccak256("checkpoint-fin-past");
+        fin.expiresAt = uint64(block.timestamp);
+        bytes[] memory finPastSigs = _quorum(verifier.hashTicketAttestation(fin));
+        assertTrue(verifier.verifyFinalizationAttestation(fin, finPastSigs));
+        assertEq(verifier.checkpointHashes(9), fin.checkpointHash);
     }
 
     function test_bind_onceThen48h_andCancel() public {

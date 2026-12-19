@@ -61,13 +61,13 @@ TicketAttestation(
 
 The EIP-712 domain includes the verifier address and `block.chainid`, so a signature for the Base verifier does not verify on the Arbitrum verifier.
 
-`expiresAt` is a unix timestamp and is the last field of the type string. Both actions fail closed when `expiresAt` is `0` or when `block.timestamp >= expiresAt`. The verifier checks that before quorum and before it records a checkpoint. The destination adapter checks it again before release. The source vault checks it again on finalization, and also requires:
+`expiresAt` is a unix timestamp and is the last field of the type string. Release fails closed when `expiresAt` is `0` or when `block.timestamp >= expiresAt`. Finalization fails closed only when `expiresAt` is `0`, and requires `expiresAt <= lock.refundAfter - SAFETY_MARGIN`, so finalization can succeed after `expiresAt` while the lock is open and before `refundAfter`. The verifier checks the action-specific expiry rule before quorum and before it records a checkpoint. The destination adapter checks the release rule again before release. The source vault checks the finalization rule again, and also requires:
 
 ```
 expiresAt <= lock.refundAfter - SAFETY_MARGIN
 ```
 
-`SAFETY_MARGIN` is 1 hour. Attestors must put that same bound on the release attestation and on the finalization attestation. A release after expiry reverts, and the user can still `reclaimExpiredLock` once `refundAfter` has passed, because an expired ticket was never finalized. Finalizing after expiry is rejected for the same reason: the destination can no longer pay, so the source lock must stay refundable.
+`SAFETY_MARGIN` is 1 hour. Attestors must put that same bound on the release attestation and on the finalization attestation. A release after expiry reverts. If the destination never paid, the user can still `reclaimExpiredLock` once `refundAfter` has passed. If the destination already released before expiry, the source can still finalize after `expiresAt` while the lock is open and before `refundAfter`, so the user cannot reclaim a ticket that was already paid out.
 
 Checkpoints are append-only per height. A different hash at a height that was already recorded reverts (`CheckpointConflict`). The same hash at the same height is idempotent. A height below `latestCheckpointHeight` is accepted and does not decrease `latestCheckpointHeight`. `latestCheckpointHeight` advances only when the new height is strictly greater. An older in-flight ticket therefore still verifies after a later height has been stored. Replay protection is `consumedTickets` on the adapter and `LockStatus` on the vault, not a regression revert.
 
@@ -116,7 +116,7 @@ ticketId = keccak256(abi.encode(
 
 Destination replay: `consumedTickets[ticketId] = true` is written before either `safeTransfer`. A second `releaseWithAttestation` for that id reverts.
 
-Finalization: `markTicketFinalized(att, signatures)` checks the lock is open and that the attestation binds the lock's token, amount, recipient, and dest chain. It rejects `expiresAt == 0`, `block.timestamp >= expiresAt`, and `expiresAt > refundAfter - SAFETY_MARGIN`, then calls `verifyFinalizationAttestation`. Status becomes finalized and `finalizedBalance[token]` increases by the lock amount. Open locks are not included in that balance. A finalized ticket cannot be refunded. The `(ticketId, checkpointHash)` pair alone is not enough to authorize finalization, because it does not carry the signed fields.
+Finalization: `markTicketFinalized(att, signatures)` checks the lock is open and that the attestation binds the lock's token, amount, recipient, and dest chain. It rejects `expiresAt == 0` and `expiresAt > refundAfter - SAFETY_MARGIN`, then calls `verifyFinalizationAttestation`. Finalization can succeed after `expiresAt` while the lock is open and before `refundAfter`. Status becomes finalized and `finalizedBalance[token]` increases by the lock amount. Open locks are not included in that balance. A finalized ticket cannot be refunded. The `(ticketId, checkpointHash)` pair alone is not enough to authorize finalization, because it does not carry the signed fields.
 
 Finalized inventory can leave the vault only through `queueWithdrawFinalized(token, to, amount)`, then `executeWithdrawFinalized(opId)` after 48 hours, or `cancelWithdrawFinalized(opId)`. Queue and cancel are owner-only. Execute is owner-only and `nonReentrant`. `to` must be non-zero, `amount` must be non-zero, and `amount` must be `<= finalizedBalance[token]` both at queue and at execute. Execute decrements `finalizedBalance` before the transfer, and it reverts if the token balance is below `finalizedBalance` (`FinalizedInsolvent`). After a withdrawal the vault's token balance is still at least the sum of open locks for that token, because only the finalized balance is spent. Pause does not block this path, so a pause cannot trap finalized inventory that the owner has already queued.
 
@@ -188,7 +188,7 @@ Guardian, owner, and pending owner are disjoint non-zero addresses. On the verif
 | Locked amount equals tokens received | Balance delta, revert on 0 or on extra |
 | Pause blocks lock, release, refund, and verify | `whenNotPaused` |
 | Guardian pause does not wait | `pause()` has no timelock |
-| Release and finalization require `expiresAt != 0` and `block.timestamp < expiresAt` | Verifier, adapter, and vault. Vault also enforces `expiresAt <= refundAfter - SAFETY_MARGIN` |
+| Release requires `expiresAt != 0` and `block.timestamp < expiresAt`. Finalization requires `expiresAt != 0` and can succeed after `expiresAt` while the lock is open and before `refundAfter` | Verifier and adapter enforce the release rule. Verifier and vault enforce the finalization rule. Vault also enforces `expiresAt <= refundAfter - SAFETY_MARGIN` |
 | Open locks stay solvent after a finalized withdrawal | `finalizedBalance` is the only spendable source inventory. Token balance must cover it at execute |
 | Owner, pending owner, guardian, and (on the verifier) attestors stay disjoint | `transferOwnership`, `_transferOwnership`, guardian queue and execute, attestor queue and execute |
 | Verify entrypoints are not permissionless | `OnlyDestAdapter`, `OnlyBridgeVault`. First bind is once. Later rotation waits 48 hours |
@@ -207,7 +207,7 @@ Guardian, owner, and pending owner are disjoint non-zero addresses. On the verif
 
 ## Audit bounce fixes
 
-1. `TicketAttestation.expiresAt` is part of the EIP-712 type. Release and finalization revert when it is zero or not strictly in the future. Finalization also reverts when `expiresAt > refundAfter - SAFETY_MARGIN` (1 hour). `MIN_LOCK_DURATION` is 2 hours. An expired ticket can be reclaimed, and release stays impossible after that.
+1. `TicketAttestation.expiresAt` is part of the EIP-712 type. Release fails closed when `expiresAt == 0` or `block.timestamp >= expiresAt`. Finalization fails closed only when `expiresAt == 0`, and requires `expiresAt <= refundAfter - SAFETY_MARGIN` (1 hour), so finalization can succeed after `expiresAt` while the lock is open and before `refundAfter`. `MIN_LOCK_DURATION` is 2 hours. An expired ticket that was never released can be reclaimed, and release stays impossible after that.
 2. The daily cap is a 24-slot hourly ring (`Bucket { uint64 hourIndex; uint192 amount }`). Used is O(24). Stale slots reset on write. `requireRoom` is not called before `consume`.
 3. An older checkpoint height no longer reverts and does not lower `latestCheckpointHeight`. A conflicting hash at the same height still reverts. `verifyTicketAttestation` is only the bound adapter. `verifyFinalizationAttestation` is only the bound vault. The first bind is owner-only with no delay. A later rotation waits 48 hours and can be cancelled.
 4. `finalizedBalance[token]` increases only when a lock is finalized. Withdrawal of that balance is a 48-hour owner queue, bounded by `finalizedBalance` at queue and at execute. Open locks stay refundable.

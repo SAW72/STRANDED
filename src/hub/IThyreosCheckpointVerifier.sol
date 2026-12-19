@@ -10,10 +10,12 @@ interface IThyreosCheckpointVerifier {
     /// @dev EIP-712 struct signed by hardware attestors.
     ///      `action` 1 = release on the destination spoke.
     ///      `action` 2 = finalize the source lock (cannot be refunded).
-    ///      `expiresAt` is a unix timestamp. Both actions fail closed when it
-    ///      is zero or when `block.timestamp >= expiresAt`.
-    ///      On the source vault the same field must also satisfy
-    ///      `expiresAt <= lock.refundAfter - SAFETY_MARGIN`.
+    ///      `expiresAt` is a unix timestamp. Release fails closed when it is
+    ///      zero or when `block.timestamp >= expiresAt`. Finalization fails
+    ///      closed only when it is zero. On the source vault the same field
+    ///      must also satisfy `expiresAt <= lock.refundAfter - SAFETY_MARGIN`,
+    ///      so finalization can succeed after `expiresAt` while the lock is
+    ///      open and before `refundAfter`.
     struct TicketAttestation {
         bytes32 ticketId;
         uint8 action;

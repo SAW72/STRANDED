@@ -313,8 +313,11 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
     ///         `verifier.verifyFinalizationAttestation` (3-of-5, checkpoint commit).
     ///         The attestation must bind this lock's token, amount, recipient, and dest.
     ///         Invariant: `att.expiresAt <= lock.refundAfter - SAFETY_MARGIN`, and
-    ///         `att.expiresAt` is non-zero and strictly in the future. That closes
-    ///         the destination release window before this lock can be refunded.
+    ///         `att.expiresAt` is non-zero. Finalization may succeed after
+    ///         `expiresAt` while the lock is open and before `refundAfter`.
+    ///         That closes the destination release window before this lock can
+    ///         be refunded, and still lets a ticket already paid out on the
+    ///         destination be finalized on the source.
     function markTicketFinalized(
         IThyreosCheckpointVerifier.TicketAttestation calldata att,
         bytes[] calldata signatures
@@ -327,7 +330,7 @@ contract StrandedBridgeVault is Ownable2Step, Pausable, ReentrancyGuard {
             att.destChainId != lock.destChainId || att.token != lock.token || att.recipient != lock.destRecipient
                 || att.amount != lock.amount || att.checkpointHash == bytes32(0)
         ) revert LockBindingMismatch();
-        if (att.expiresAt == 0 || block.timestamp >= att.expiresAt) revert AttestationExpired(att.expiresAt);
+        if (att.expiresAt == 0) revert AttestationExpired(att.expiresAt);
         if (uint256(lock.refundAfter) <= SAFETY_MARGIN) revert ExpiryBreaksMargin(att.expiresAt, lock.refundAfter);
         uint64 latestExpiry = lock.refundAfter - uint64(SAFETY_MARGIN);
         if (att.expiresAt > latestExpiry) revert ExpiryBreaksMargin(att.expiresAt, lock.refundAfter);
