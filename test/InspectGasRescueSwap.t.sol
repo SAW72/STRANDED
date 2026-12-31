@@ -41,7 +41,7 @@ contract InspectGasRescueSwapTest is Test {
     }
 
     function test_judgeNotes_funded_doesNotBlockSubmit() public {
-        vm.deal(LIVE_RELAYER, 0.10 ether);
+        vm.deal(LIVE_RELAYER, 0.1 ether);
         string memory notes = inspect.judgeNotes();
         assertTrue(_contains(notes, '"hotWalletUnderfunded":false'));
         assertTrue(_contains(notes, '"liveSubmitBlocked":false'));
