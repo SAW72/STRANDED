@@ -60,7 +60,7 @@ contract HackQuestStatus is Script {
     address internal constant DEMO_GRTT_HOLDER = 0x5BFd261b1eF7e61Bfea1ebfC87bDD8F4244BBA37;
     uint256 internal constant DEMO_AMOUNT_IN = 1 ether;
     /// @dev Spencer / Chain Ops target before a live `rescueWithPermit` submit.
-    uint256 internal constant HOT_WALLET_MIN_WEI = 0.10 ether;
+    uint256 internal constant HOT_WALLET_MIN_WEI = 0.1 ether;
     /// @dev Issue #24 Tokenomics: MATCH current Relayer numbers. USD-hybrid is
     ///      deferred (not a live Relayer bug). Do not rewrite fee math here.
     string internal constant FEE_POSTURE_NOTE =
@@ -88,7 +88,7 @@ contract HackQuestStatus is Script {
 
     /// @notice Build the JSON blob for live GRTT and the chain's documented swap.
     ///         Does not read `DEMO_TOKEN`. Deploys a local Lens (`new` is outside
-    ///         `startBroadcast` — never broadcast from here).
+    ///         `startBroadcast` - never broadcast from here).
     function reportJson(
         address user,
         uint256 nonce,

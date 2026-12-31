@@ -19,6 +19,11 @@ interface IGasRescue {
 
     /// @notice Relayer submits a signed Order: permit-pull `amount`, send `feeAmount` to
     ///         `feeTo`, return the remainder to `user`. Token must be allowlisted.
-    function rescueWithPermit(Order calldata order, bytes calldata orderSignature, uint8 v, bytes32 r, bytes32 s)
-        external;
+    function rescueWithPermit(
+        Order calldata order,
+        bytes calldata orderSignature,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external;
 }

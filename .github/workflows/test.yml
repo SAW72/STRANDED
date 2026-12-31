@@ -98,8 +98,9 @@ jobs:
           grep -F "15 passed; 0 failed; 0 skipped" h1-summary.txt
 
   # Base Sepolia fork proof for the delist steps. No key and no broadcast.
-  # This workflow never sets BASE_SEPOLIA_RPC_URL. The job always uses the
-  # public endpoint https://sepolia.base.org. --fork-url selects chain id 84532,
+  # This workflow never sets BASE_SEPOLIA_RPC_URL. The job uses the free public
+  # archive endpoint https://base-sepolia.gateway.tenderly.co, because
+  # https://sepolia.base.org pruned block 48077171. --fork-url selects chain id 84532,
   # so the fork tests run. Without that fork, an unset env var skips them.
   # The suite line must show 10 passed and 0 skipped. This job is not a required
   # status check; a failure here is still a failure (no continue-on-error).
@@ -125,7 +126,7 @@ jobs:
       - name: Fork proof
         run: |
           set -euo pipefail
-          RPC="https://sepolia.base.org"
+          RPC="https://base-sepolia.gateway.tenderly.co"
           CHAIN="$(cast chain-id --rpc-url "$RPC")"
           echo "chain_id=${CHAIN}"
           test "$CHAIN" = "84532"
