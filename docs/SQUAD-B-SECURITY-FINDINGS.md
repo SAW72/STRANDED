@@ -23,7 +23,7 @@ The live Arb/Base Sepolia contracts are untouched. `GasRescueLens.LIVE_OWNER` (`
 
 `setFinderFeeBps`, `setMinBond`, and the rescue allowlist setters stay callable while paused so the owner can tighten policy before unpausing. They do not move ETH.
 
-`withdrawBond` and `reclaimExpired` stay open while paused (`test_M4_reclaimExpired_worksWhilePaused`, `test_pause_depositsRevert_exitsStayOpen`). A poster can take unused bond out, and can reclaim an expired find, without waiting for `unpause`. New bond (`depositBond`, value-bearing `receive`, `registerFind`) and `claimFind` still revert `EnforcedPause`.
+Phase 1 pause correction (this branch): `withdrawBond` and `reclaimExpired` now revert `EnforcedPause` while paused (`test_M4_reclaimExpired_worksWhilePaused`, `test_pause_depositsRevert_exitsStayOpen`, `test_pause_withdrawBond_revertsEnforcedPause`, `test_pause_reclaimExpired_revertsEnforcedPause`). A poster waits for `unpause()`, then both exits work again (`test_unpause_withdrawBondAndReclaimExpiredSucceed`). New bond (`depositBond`, value-bearing `receive`, `registerFind`) and `claimFind` still revert `EnforcedPause`. The table row above records the earlier Squad B patch, which left those two exits open. That exit path is closed.
 
 ## GasRescueLens
 
@@ -45,21 +45,21 @@ Slither 0.11.6 analyzed 50 in-`src` contracts (production, demo helpers, and moc
 
 ### Production findings left in place (false positives)
 
-**`arbitrary-send-erc20` (High) — `GasRescue._pullAndSettle`, `GasRescueSwap._pullSwapAndSettle`.**
+**`arbitrary-send-erc20` (High) - `GasRescue._pullAndSettle`, `GasRescueSwap._pullSwapAndSettle`.**
 `transferFrom` uses `order.user`, not `msg.sender`. That is the product: an allowlisted relayer pulls a wallet that signed the EIP-712 order and the permit. The signer is recovered before the pull, the nonce is consumed inside `nonReentrant`, and the user's balance must fall by exactly the signed amount. Changing `from` to `msg.sender` would pay the relayer. Not a bug.
 
-**`arbitrary-send-eth` (High) — `GasRescueSwap._settleAndSwap` to `order.nativeTo`.**
+**`arbitrary-send-eth` (High) - `GasRescueSwap._settleAndSwap` to `order.nativeTo`.**
 `nativeTo` is a signed order field. The relayer cannot redirect it. `nativeOut` is this job's ETH delta after the pre-pull dust sweep, and it must be at least the signed `minAmountOut`. The contract then requires a zero ETH balance, so the call sends that delta and nothing else.
 
-**`reentrancy-balance` (High) — balance snapshot before `transferFrom` / Permit2, compared after.**
+**`reentrancy-balance` (High) - balance snapshot before `transferFrom` / Permit2, compared after.**
 The snapshot is the check, not a stale read. The post-call balance is loaded again. A token that donates or skims during the callback fails `FoTOrBalanceMismatch` and the whole transaction rolls back. Both rescue entrypoints are `nonReentrant`, so the callback cannot re-enter a rescue. Same pattern on `LockedDemoSwapRouter.swapExact` (also `nonReentrant`); that router was not edited.
 
-**`timestamp` (Low) — order and find deadlines.**
+**`timestamp` (Low) - order and find deadlines.**
 `block.timestamp` is compared to a user- or poster-supplied deadline. It is not used as a random source. Removing it would drop expiry.
 
 ### Out of scope for a code change
 
-**`incorrect-equality` (Medium) — `LockedDemoSwapRouter.sweepToken` `bal == 0`.**
+**`incorrect-equality` (Medium) - `LockedDemoSwapRouter.sweepToken` `bal == 0`.**
 Demo helper, not a production rescue contract. `bal == 0` means "nothing to sweep", then the function reverts. A donation makes the sweep succeed, which is what the owner function is for. Not the strict-equality balance invariant Slither is warning about. The router was not given `Pausable`: that would expand the demo surface, and it would not change the live router at `0xFE22…f7fc`.
 
 **Mocks (`EvilDifferentTokenPermit2`, `MockPermit2`, `MockSwapRouter`, `SiphonEip2612Token`).**
@@ -94,10 +94,10 @@ There is no owner function that withdraws ETH. `setPermit2(address,bool)` always
 
 | Outflow | Who triggers it | Limit |
 | --- | --- | --- |
-| `withdrawBond(amount)` to `msg.sender` | That poster, including while paused | `amount <= availableBond(poster)` which is `posterBond - lockedBond`. Cannot spend a find's locked bond. `amount == 0` transfers nothing. |
+| `withdrawBond(amount)` to `msg.sender` | That poster, contract not paused | `amount <= availableBond(poster)` which is `posterBond - lockedBond`. Cannot spend a find's locked bond. `amount == 0` transfers nothing. Reverts `EnforcedPause` while paused. |
 | `claimFind` bounty to `msg.sender` | The relayer on the matching `GasRescueSwap` receipt, contract not paused, same chain, before the find deadline | `bounty` wei from **this find's** `findBond` only. `bounty` was capped by the bond at register. Zero bounty skips the call. Other finds and unlocked deposits stay. |
 | `claimFind` refund to `find.poster` | Same claim | `findBond - bounty` of that find. |
-| `reclaimExpired` to `find.poster` | The poster, after `deadline`, including while paused, same chain, not already claimed | The full remaining `findBond` for that find. Marks the find claimed so a late receipt cannot pay it. |
+| `reclaimExpired` to `find.poster` | The poster, after `deadline`, contract not paused, same chain, not already claimed | The full remaining `findBond` for that find. Marks the find claimed so a late receipt cannot pay it. Reverts `EnforcedPause` while paused. |
 
 The owner cannot withdraw bonds. `setFinderFeeBps` only changes an off-chain token-unit figure on `FindClaimed` (max 10%). It never sends ETH.
 
@@ -118,7 +118,7 @@ The live router inventory (0.0195 ETH at `0xFE22f32eF7a8f64B6c9E1CCAe31817B54184
 Pause authority is the `Ownable2Step` owner of **each** contract. There is no shared pause flag and no agent key. `renounceOwnership` reverts. Ownership moves only through `transferOwnership` then `acceptOwnership` on that contract.
 
 1. From the owner account, call `pause()` on each deployed instance that must stop: `GasRescueSwap` (the product), `StrandedRegistry` if that deployment exists, and the `GasRescue` harness if one is in use. One transaction per contract.
-2. While paused, rescues, registry registration, claims, bond deposits, and value-bearing `receive` revert `EnforcedPause`. `withdrawBond` and `reclaimExpired` stay open. Allowlist and fee setters still work. Use them to delist a token, router, or relayer, or to turn `permit2Enabled` off, before unpausing.
+2. While paused, rescues, registry registration, claims, bond deposits, value-bearing `receive`, `withdrawBond`, and `reclaimExpired` revert `EnforcedPause`. Allowlist and fee setters still work. Use them to delist a token, router, or relayer, or to turn `permit2Enabled` off, before unpausing. After `unpause()`, unused bond and expired finds can exit again.
 3. Confirm with `paused() == true`. `GasRescueLens.status().paused` reads the swap it was constructed against.
 4. To resume, the same owner calls `unpause()` on that contract. A second `pause` while paused reverts `EnforcedPause`. A second `unpause` while running reverts `ExpectedPause`.
 5. This repo does not watch balances or pause automatically. Pause is a manual owner transaction.
