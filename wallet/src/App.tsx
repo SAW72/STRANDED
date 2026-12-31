@@ -614,7 +614,6 @@ function RescueApp() {
       </p>
       <StrandedCelebration kind={celebration} onDone={() => setCelebration(null)} />
       <StrandedHero onPlay={() => setCelebration("rescue")} />
-      <RescueGuide />
 
       <section className="card" id="rescue">
         <h2>1. Network</h2>
@@ -1007,6 +1006,8 @@ function RescueApp() {
       </section>
       </>
       )}
+
+      <RescueGuide />
 
       {configProblems.length > 0 && (
         <p className="footer-note">
