@@ -1,4 +1,4 @@
-import { createPublicClient, createWalletClient, encodeFunctionData, http as viemHttp, keccak256, parseTransaction } from "viem";
+import { createPublicClient, createWalletClient, encodeFunctionData, keccak256, parseTransaction } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { arbitrumSepolia } from "viem/chains";
 import { createRelayerApp } from "./app.mjs";
@@ -13,7 +13,18 @@ import {
   logSimulationFailure,
   simulationFailure,
 } from "./httpError.mjs";
-import { createKillSwitch, parseEnvFlag } from "./killSwitch.mjs";
+import {
+  PERMIT_NONCE_STATUS,
+  checkPermitNonceConsumed,
+  createIdempotencyStore,
+  withRescueIntentClaim,
+} from "./idempotencyStore.mjs";
+import {
+  createKillSwitch,
+  isSupportedTestnetChain,
+  parseChainKillSwitches,
+  parseEnvFlag,
+} from "./killSwitch.mjs";
 import { createNonceStore } from "./nonceStore.mjs";
 import { createBuildQuote, encodeSwapData } from "./quote.mjs";
 import { rescueAbi } from "./rescueAbi.mjs";
@@ -36,6 +47,13 @@ import {
   isUnderpricedError,
   withBroadcastRetry,
 } from "./retry.mjs";
+import {
+  createBoundedTransport,
+  createLiveStatus,
+  parseHealthRpcTimeoutMs,
+  parseRpcTimeoutMs,
+  withRpcTimeout,
+} from "./rpcTimeout.mjs";
 
 if (process.env.RELAYER_KEY_FILE || process.env.RELAYER_PRIVATE_KEY_FILE) {
   console.error("Key files are forbidden. Export RELAYER_PRIVATE_KEY in the process environment only.");
@@ -47,7 +65,7 @@ function relayerPrivateKey() {
     .trim()
     .replace(/^['"]|['"]$/g, "");
   if (!raw) {
-    console.error("RELAYER_PRIVATE_KEY is missing — set it in the process environment. Do not read a key file.");
+    console.error("RELAYER_PRIVATE_KEY is missing -- set it in the process environment. Do not read a key file.");
     process.exit(1);
   }
   const hex = raw.startsWith("0x") || raw.startsWith("0X") ? raw.slice(2) : raw;
@@ -73,6 +91,8 @@ const HOST = process.env.HOST || (process.env.RENDER ? "0.0.0.0" : "127.0.0.1");
 const FEE_TO = process.env.FEE_TO;
 const ROUTER = process.env.ROUTER_ADDRESS;
 const CHAIN_ID = Number(process.env.CHAIN_ID || 421614);
+const RPC_TIMEOUT_MS = parseRpcTimeoutMs(process.env.RPC_TIMEOUT_MS);
+const HEALTH_RPC_TIMEOUT_MS = parseHealthRpcTimeoutMs(process.env.HEALTH_RPC_TIMEOUT_MS, RPC_TIMEOUT_MS);
 // DEMO_TOKEN overrides TOKEN_ADDRESS after H1. Unset, TOKEN_ADDRESS (live GRTT) stays the demo token.
 const TOKEN = process.env.DEMO_TOKEN || process.env.TOKEN_ADDRESS;
 const DATA_DIR = process.env.DATA_DIR || "./data";
@@ -96,9 +116,15 @@ if (!SWAP || !FEE_TO || !ROUTER) {
   process.exit(1);
 }
 
+if (!isSupportedTestnetChain(CHAIN_ID)) {
+  console.error(`Unsupported CHAIN_ID ${CHAIN_ID}. Testnet only (421614 or 84532); mainnet is refused.`);
+  process.exit(1);
+}
+
 const account = privateKeyToAccount(relayerPrivateKey());
 
-const transport = viemHttp(RPC_URL, {
+const transport = createBoundedTransport(RPC_URL, {
+  timeoutMs: RPC_TIMEOUT_MS,
   fetchOptions: {
     headers: { "User-Agent": "stranded-relayer/1.0" },
   },
@@ -123,34 +149,43 @@ const usedNoncesAbi = [
   },
 ];
 
-const killSwitch = createKillSwitch({ initial: parseEnvFlag(process.env.KILL_SWITCH) });
+const killSwitch = createKillSwitch({
+  initial: parseEnvFlag(process.env.KILL_SWITCH),
+  initialChains: parseChainKillSwitches(process.env),
+  dataDir: DATA_DIR,
+});
+const idempotencyStore = createIdempotencyStore({ dataDir: DATA_DIR });
 const rescueLog = createRescueLog({ dataDir: DATA_DIR });
+
+function readUsedNonce(user, nonce) {
+  return withRpcTimeout(
+    () =>
+      publicClient.readContract({
+        address: /** @type {`0x${string}`} */ (SWAP),
+        abi: usedNoncesAbi,
+        functionName: "usedNonces",
+        args: [/** @type {`0x${string}`} */ (user), nonce],
+      }),
+    RPC_TIMEOUT_MS,
+    "usedNonces",
+  );
+}
+
 const nonceStore = createNonceStore({
-  isNonceUsed: async (user, nonce) =>
-    publicClient.readContract({
-      address: /** @type {`0x${string}`} */ (SWAP),
-      abi: usedNoncesAbi,
-      functionName: "usedNonces",
-      args: [/** @type {`0x${string}`} */ (user), nonce],
-    }),
+  isNonceUsed: (user, nonce) => readUsedNonce(user, nonce),
+});
+
+const baseLiveStatus = createLiveStatus({
+  publicClient,
+  swap: SWAP,
+  relayerAddress: account.address,
+  chainId: CHAIN_ID,
+  healthTimeoutMs: HEALTH_RPC_TIMEOUT_MS,
 });
 
 async function liveStatus() {
-  const [blockNumber, chainId, bytecode] = await Promise.all([
-    publicClient.getBlockNumber(),
-    publicClient.getChainId(),
-    publicClient.getCode({ address: /** @type {`0x${string}`} */ (SWAP) }),
-  ]);
   return {
-    ok: true,
-    live: true,
-    stubRpc: false,
-    chainId: Number(chainId),
-    blockNumber: blockNumber.toString(),
-    swap: SWAP,
-    swapCode: Boolean(bytecode && bytecode !== "0x"),
-    relayer: account.address,
-    rpc: "live",
+    ...(await baseLiveStatus()),
     pointsHook: pointsPushEnabled(process.env),
   };
 }
@@ -197,7 +232,7 @@ function asOrder(raw) {
 async function readSentBlock() {
   for (let i = 0; i < 3; i += 1) {
     try {
-      const head = await publicClient.getBlockNumber();
+      const head = await withRpcTimeout(() => publicClient.getBlockNumber(), RPC_TIMEOUT_MS, "getBlockNumber");
       if (typeof head === "bigint" && head > 0n) return head.toString();
     } catch {
       /* the next try, or leave the block unset */
@@ -207,24 +242,34 @@ async function readSentBlock() {
 }
 
 async function signRescue(txData) {
-  const request = await walletClient.prepareTransactionRequest({
-    account,
-    to: /** @type {`0x${string}`} */ (SWAP),
-    data: txData,
-  });
+  const request = await withRpcTimeout(
+    () =>
+      walletClient.prepareTransactionRequest({
+        account,
+        to: /** @type {`0x${string}`} */ (SWAP),
+        data: txData,
+      }),
+    RPC_TIMEOUT_MS,
+    "prepareTransactionRequest",
+  );
   const serialized = await walletClient.signTransaction(request);
   const parsed = parseTransaction(serialized);
   return { serialized, parsed, hash: keccak256(serialized) };
 }
 
 function simulateRescue(args) {
-  return publicClient.simulateContract({
-    account,
-    address: /** @type {`0x${string}`} */ (SWAP),
-    abi: rescueAbi,
-    functionName: "rescueWithPermit",
-    args,
-  });
+  return withRpcTimeout(
+    () =>
+      publicClient.simulateContract({
+        account,
+        address: /** @type {`0x${string}`} */ (SWAP),
+        abi: rescueAbi,
+        functionName: "rescueWithPermit",
+        args,
+      }),
+    RPC_TIMEOUT_MS,
+    "simulateContract",
+  );
 }
 
 function isReceiptNotFound(err) {
@@ -267,9 +312,14 @@ async function minedSignedRescue(signedForRequest) {
     if (!item || typeof item.hash !== "string") continue;
     let receipt;
     try {
-      receipt = await publicClient.getTransactionReceipt({
-        hash: /** @type {`0x${string}`} */ (item.hash),
-      });
+      receipt = await withRpcTimeout(
+        () =>
+          publicClient.getTransactionReceipt({
+            hash: /** @type {`0x${string}`} */ (item.hash),
+          }),
+        RPC_TIMEOUT_MS,
+        "getTransactionReceipt",
+      );
     } catch (err) {
       if (isReceiptNotFound(err)) continue;
       throw err;
@@ -279,18 +329,14 @@ async function minedSignedRescue(signedForRequest) {
   return null;
 }
 
-async function permitNonceConsumed(user, nonce) {
-  try {
-    const used = await publicClient.readContract({
-      address: /** @type {`0x${string}`} */ (SWAP),
-      abi: usedNoncesAbi,
-      functionName: "usedNonces",
-      args: [/** @type {`0x${string}`} */ (user), nonce],
-    });
-    return used === true;
-  } catch {
-    return false;
-  }
+/** Fail-closed permit nonce check: returns "confirmed" | "pending" | "absent" (never false on RPC error). */
+function permitNonceConsumed(user, nonce) {
+  return checkPermitNonceConsumed({
+    readUsedNonce,
+    user,
+    nonce,
+    timeoutMs: RPC_TIMEOUT_MS,
+  });
 }
 
 function callDigest(txData, user) {
@@ -333,17 +379,50 @@ async function submitRescue(body) {
       body.s ?? body.permitS,
       swapData,
     ];
-    try {
-      await simulateRescue(args);
-    } catch (err) {
-      logSimulationFailure(err);
-      throw simulationFailure(err);
-    }
-    const sentBlock = await readSentBlock();
     const txData = encodeFunctionData({ abi: rescueAbi, functionName: "rescueWithPermit", args });
-    const signedForRequest = [];
-    let signed = null;
-    const txHash = await withBroadcastRetry(
+    const call = callDigest(txData, order.user);
+    const intent = {
+      chainId: Number(order.chainId || CHAIN_ID),
+      user: order.user,
+      nonce: order.nonce,
+    };
+
+    return await withRescueIntentClaim(
+      {
+        store: idempotencyStore,
+        intent,
+        orderDigest: call.txInputHash,
+        getReceipt: (hash) =>
+          publicClient.getTransactionReceipt({ hash: /** @type {`0x${string}`} */ (hash) }),
+        isReceiptNotFound,
+        receiptSucceeded,
+        checkPermitNonce: permitNonceConsumed,
+        timeoutMs: RPC_TIMEOUT_MS,
+      },
+      async (reconciled) => {
+        if (reconciled.action === "return_confirmed") {
+          markIdempotentConsumed(order.user, order.nonce);
+          return { ok: true, txHash: reconciled.txHash, stubRpc: false, attempts: 0, idempotent: true };
+        }
+
+        try {
+          await simulateRescue(args);
+        } catch (err) {
+          logSimulationFailure(err);
+          throw simulationFailure(err);
+        }
+        const sentBlock = await readSentBlock();
+        // Write-ahead durable pending record BEFORE signing or broadcasting.
+        await idempotencyStore.recordPending(intent, {
+          orderDigest: call.txInputHash,
+          sentBlock,
+          allowExistingPending: Boolean(reconciled.allowExistingPending),
+        });
+
+        const signedForRequest = [];
+        let signed = null;
+        let verifiedInclusion = false;
+        const txHash = await withBroadcastRetry(
       async (attempt) => {
         attempts = attempt;
         if (!signed) {
@@ -351,12 +430,18 @@ async function submitRescue(body) {
             const mined = await minedSignedRescue(signedForRequest);
             if (mined) {
               signed = mined;
+              verifiedInclusion = true;
               return mined.hash;
             }
-            if (await permitNonceConsumed(order.user, order.nonce)) {
+            const nonceStatus = await permitNonceConsumed(order.user, order.nonce);
+            if (nonceStatus === PERMIT_NONCE_STATUS.CONFIRMED) {
               const used = { errorName: "UsedNonce", shortMessage: "UsedNonce" };
               logSimulationFailure(used);
               throw simulationFailure(used);
+            }
+            if (nonceStatus === PERMIT_NONCE_STATUS.PENDING) {
+              // Fail closed on RPC error/timeout: never re-sign when nonce state is unknown.
+              throw new Error("timeout: permit nonce state unknown; refusing to re-sign");
             }
             try {
               await simulateRescue(args);
@@ -367,15 +452,21 @@ async function submitRescue(body) {
           }
           signed = await signRescue(txData);
           signedForRequest.push(signed);
+          await idempotencyStore.recordSignedHash(intent, signed.hash);
         }
         try {
-          return await walletClient.sendRawTransaction({ serializedTransaction: signed.serialized });
+          return await withRpcTimeout(
+            () => walletClient.sendRawTransaction({ serializedTransaction: signed.serialized }),
+            RPC_TIMEOUT_MS,
+            "sendRawTransaction",
+          );
         } catch (err) {
           if (isAlreadyKnownError(err)) return signed.hash;
           if (isNonceRetryError(err) || isUnderpricedError(err)) {
             const mined = await minedSignedRescue(signedForRequest);
             if (mined) {
               signed = mined;
+              verifiedInclusion = true;
               return mined.hash;
             }
             signed = null;
@@ -389,12 +480,14 @@ async function submitRescue(body) {
         log: retryLog,
       },
     );
+    if (verifiedInclusion) {
+      await idempotencyStore.recordConfirmed(intent, { txHash, orderDigest: call.txInputHash });
+    }
     nonceStore.markConsumed(order.user, order.nonce);
     const parsed = signed.parsed;
     const txFrom = String(parsed.from || account.address);
     const txNonce = parsed.nonce === undefined || parsed.nonce === null ? undefined : parsed.nonce.toString();
     const txTo = parsed.to ? String(parsed.to) : String(SWAP);
-    const call = callDigest(txData, order.user);
     await rescueLog.append({
       event: "rescue_ok",
       ...summary,
@@ -428,13 +521,20 @@ async function submitRescue(body) {
     } catch {
       console.error("points_notify", "error");
     }
-    return { ok: true, txHash, stubRpc: false, attempts };
+        return { ok: true, txHash, stubRpc: false, attempts };
+      },
+    );
   } catch (err) {
     const raw = `${err && err.error ? err.error : ""} ${err && err.revert ? err.revert : ""} ${err && err.shortMessage ? err.shortMessage : ""} ${err && err.message ? err.message : ""}`;
     if (/used[_ ]?nonce/i.test(raw)) {
       try {
         if (body.order?.user != null && body.order?.nonce != null) {
           nonceStore.markConsumed(body.order.user, body.order.nonce);
+          await idempotencyStore.recordConfirmed({
+            chainId: Number(body.order.chainId || CHAIN_ID),
+            user: body.order.user,
+            nonce: body.order.nonce,
+          });
         }
       } catch {
         /* ignore */
@@ -452,6 +552,10 @@ async function submitRescue(body) {
     });
     throw pub;
   }
+}
+
+function markIdempotentConsumed(user, nonce) {
+  nonceStore.markConsumed(user, nonce);
 }
 
 const rescueLimiter = createRescueLimiter({
@@ -477,7 +581,7 @@ function lookupPointsNonce(from, nonce, item) {
 }
 
 function readPointsTx(hash) {
-  return publicClient.getTransaction({ hash });
+  return withRpcTimeout(() => publicClient.getTransaction({ hash }), RPC_TIMEOUT_MS, "getTransaction");
 }
 
 function confirmPointsReceipt(hash) {
@@ -547,7 +651,7 @@ function replayProvenPoints() {
 
 server.listen(PORT, HOST, () => {
   console.log(
-    `relayer listening on ${HOST}:${PORT} stubRpc=false swap=${SWAP} relayer=${account.address} chain=${CHAIN_ID} paused=${killSwitch.isPaused()} dataDir=${DATA_DIR} walletLimit=${limitLabel(RESCUE_LIMITS.perWallet)} ipLimit=${limitLabel(RESCUE_LIMITS.perIp)} windowMs=${RESCUE_LIMITS.windowMs} trustedProxyHops=${TRUSTED_PROXY_HOPS} pointsHook=${pointsPushEnabled(process.env)}`,
+    `relayer listening on ${HOST}:${PORT} stubRpc=false swap=${SWAP} relayer=${account.address} chain=${CHAIN_ID} paused=${killSwitch.isPaused()} rpcTimeoutMs=${RPC_TIMEOUT_MS} dataDir=${DATA_DIR} walletLimit=${limitLabel(RESCUE_LIMITS.perWallet)} ipLimit=${limitLabel(RESCUE_LIMITS.perIp)} windowMs=${RESCUE_LIMITS.windowMs} trustedProxyHops=${TRUSTED_PROXY_HOPS} pointsHook=${pointsPushEnabled(process.env)}`,
   );
   replayProvenPoints();
 });

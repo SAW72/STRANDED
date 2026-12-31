@@ -19,7 +19,10 @@ contract ReentrantToken is ERC20, ERC20Permit {
 
     constructor() ERC20("Reentrant", "RENT") ERC20Permit("Reentrant") {}
 
-    function mint(address to, uint256 amount) external {
+    function mint(
+        address to,
+        uint256 amount
+    ) external {
         _mint(to, amount);
     }
 
@@ -43,10 +46,15 @@ contract ReentrantToken is ERC20, ERC20Permit {
         attackOnTransfer = attackOnTransfer_;
     }
 
-    function permit(address owner, address spender, uint256 value, uint256 deadline, uint8 v, bytes32 r, bytes32 s)
-        public
-        override
-    {
+    function permit(
+        address owner,
+        address spender,
+        uint256 value,
+        uint256 deadline,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) public override {
         if (attackOnPermit && address(target) != address(0)) {
             attackOnPermit = false;
             _reenter();
@@ -54,7 +62,11 @@ contract ReentrantToken is ERC20, ERC20Permit {
         super.permit(owner, spender, value, deadline, v, r, s);
     }
 
-    function transferFrom(address from, address to, uint256 value) public override returns (bool) {
+    function transferFrom(
+        address from,
+        address to,
+        uint256 value
+    ) public override returns (bool) {
         if (attackOnTransfer && address(target) != address(0)) {
             attackOnTransfer = false;
             _reenter();

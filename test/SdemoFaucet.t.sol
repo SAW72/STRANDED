@@ -79,11 +79,17 @@ contract SdemoFaucetTest is Test {
         assertFalse(_codeHas(address(sample), MINT_ADDRESS_UINT), "sdemo mint");
     }
 
-    function _codeHas(address target, bytes4 selector) internal view returns (bool) {
+    function _codeHas(
+        address target,
+        bytes4 selector
+    ) internal view returns (bool) {
         return _contains(target.code, abi.encodePacked(selector));
     }
 
-    function _contains(bytes memory haystack, bytes memory needle) internal pure returns (bool) {
+    function _contains(
+        bytes memory haystack,
+        bytes memory needle
+    ) internal pure returns (bool) {
         if (needle.length == 0 || haystack.length < needle.length) return false;
         for (uint256 i = 0; i <= haystack.length - needle.length; i++) {
             bool match_ = true;

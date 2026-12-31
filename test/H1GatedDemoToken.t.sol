@@ -110,19 +110,12 @@ contract H1GatedDemoTokenTest is Test {
         assertEq(fresh.balance, 0);
         assertEq(gated.balanceOf(fresh), 0);
         open.mint(fresh, DRAIN_IN);
-        (
-            IGasRescueSwap.Order memory order,
-            bytes memory sig,
-            uint8 v,
-            bytes32 r,
-            bytes32 s,
-            bytes memory swapData
-        ) = _signed(address(open), fresh, _pk(0), DRAIN_IN, 0, DRAIN_IN, MAX_PAYOUT, 0, fresh);
+        (IGasRescueSwap.Order memory order, bytes memory sig, uint8 v, bytes32 r, bytes32 s, bytes memory swapData) =
+            _signed(address(open), fresh, _pk(0), DRAIN_IN, 0, DRAIN_IN, MAX_PAYOUT, 0, fresh);
         vm.expectRevert(GasRescueSwap.TokenNotAllowed.selector);
         vm.prank(relayer);
         rescue.rescueWithPermit(order, sig, v, r, s, swapData);
-        (order, sig, v, r, s, swapData) =
-            _signed(address(gated), fresh, _pk(0), DRAIN_IN, 0, DRAIN_IN, 1, 0, fresh);
+        (order, sig, v, r, s, swapData) = _signed(address(gated), fresh, _pk(0), DRAIN_IN, 0, DRAIN_IN, 1, 0, fresh);
         vm.expectRevert(GasRescueSwap.Underfunded.selector);
         vm.prank(relayer);
         rescue.rescueWithPermit(order, sig, v, r, s, swapData);

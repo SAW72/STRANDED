@@ -64,7 +64,10 @@ contract GasRescue is IGasRescue, Ownable2Step, Pausable, ReentrancyGuard, EIP71
         _;
     }
 
-    constructor(address initialOwner, address initialRelayer) Ownable(initialOwner) EIP712("GasRescue", "1") {
+    constructor(
+        address initialOwner,
+        address initialRelayer
+    ) Ownable(initialOwner) EIP712("GasRescue", "1") {
         if (initialOwner == address(0)) revert ZeroAddress();
         if (initialRelayer != address(0)) {
             relayers[initialRelayer] = true;
@@ -77,13 +80,19 @@ contract GasRescue is IGasRescue, Ownable2Step, Pausable, ReentrancyGuard, EIP71
         revert OwnershipCannotBeRenounced();
     }
 
-    function setRelayer(address relayer, bool allowed) external onlyOwner {
+    function setRelayer(
+        address relayer,
+        bool allowed
+    ) external onlyOwner {
         if (relayer == address(0)) revert ZeroAddress();
         relayers[relayer] = allowed;
         emit RelayerUpdated(relayer, allowed);
     }
 
-    function setTokenAllowed(address token, bool allowed) external onlyOwner {
+    function setTokenAllowed(
+        address token,
+        bool allowed
+    ) external onlyOwner {
         if (token == address(0)) revert ZeroAddress();
         allowedTokens[token] = allowed;
         emit TokenAllowed(token, allowed);
@@ -101,7 +110,9 @@ contract GasRescue is IGasRescue, Ownable2Step, Pausable, ReentrancyGuard, EIP71
         return _domainSeparatorV4();
     }
 
-    function hashOrder(Order calldata order) public view returns (bytes32) {
+    function hashOrder(
+        Order calldata order
+    ) public view returns (bytes32) {
         return _hashTypedDataV4(
             keccak256(
                 abi.encode(
@@ -121,12 +132,13 @@ contract GasRescue is IGasRescue, Ownable2Step, Pausable, ReentrancyGuard, EIP71
     /// @dev Sequence is fixed: view-only checks (including unused nonce) → EIP-712
     ///      recover → underfunded check (still no nonce write) → then mark nonce used
     ///      → permit → transferFrom → exact balance delta → pay feeTo / user.
-    function rescueWithPermit(Order calldata order, bytes calldata orderSignature, uint8 v, bytes32 r, bytes32 s)
-        external
-        nonReentrant
-        whenNotPaused
-        onlyRelayer
-    {
+    function rescueWithPermit(
+        Order calldata order,
+        bytes calldata orderSignature,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external nonReentrant whenNotPaused onlyRelayer {
         _checkOrder(order);
 
         address signer = ECDSA.recover(hashOrder(order), orderSignature);
@@ -142,7 +154,9 @@ contract GasRescue is IGasRescue, Ownable2Step, Pausable, ReentrancyGuard, EIP71
         emit Rescued(order.user, order.token, order.amount, order.feeAmount, order.feeTo, order.nonce, msg.sender);
     }
 
-    function _checkOrder(Order calldata order) internal view {
+    function _checkOrder(
+        Order calldata order
+    ) internal view {
         if (block.chainid != BASE_SEPOLIA_CHAIN_ID) revert WrongChain();
         if (order.user == address(0) || order.token == address(0) || order.feeTo == address(0)) {
             revert ZeroAddress();
@@ -153,7 +167,9 @@ contract GasRescue is IGasRescue, Ownable2Step, Pausable, ReentrancyGuard, EIP71
         if (usedNonces[order.user][order.nonce]) revert UsedNonce();
     }
 
-    function _pullAndSettle(Order calldata order) internal {
+    function _pullAndSettle(
+        Order calldata order
+    ) internal {
         IERC20 token = IERC20(order.token);
         uint256 balanceBefore = token.balanceOf(address(this));
         token.safeTransferFrom(order.user, address(this), order.amount);
