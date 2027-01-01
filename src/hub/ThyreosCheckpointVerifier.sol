@@ -23,8 +23,10 @@ import {IThyreosCheckpointVerifier} from "./IThyreosCheckpointVerifier.sol";
 ///      bindings are owner calls with no delay, because this verifier is
 ///      deployed before those contracts exist. Later rotations are timelocked.
 ///      `latestCheckpointHeight` is the highest height accepted. An older
-///      height is stored and does not decrease it. Replay protection is the
-///      vault lock status and the adapter `consumedTickets` set.
+///      height is stored and does not decrease it. Replay protection for a
+///      release is `consumedReleaseTickets` in this verifier, which survives
+///      `destAdapter` rotation, plus the adapter `consumedTickets` set.
+///      Finalization replay protection is the vault lock status.
 contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausable, Ownable2Step {
     uint256 public constant QUORUM = 3;
     uint256 public constant ATTESTOR_COUNT = 5;
@@ -50,6 +52,11 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
     bool public hasCheckpoint;
     mapping(uint64 height => bytes32 hash) public checkpointHashes;
     mapping(uint64 height => bool) public checkpointRecorded;
+
+    /// @notice Release ticket IDs already verified by this verifier. Kept here,
+    ///         not only in the adapter, so a `destAdapter` rotation cannot pay
+    ///         the same release ticket again from a fresh adapter.
+    mapping(bytes32 ticketId => bool) public consumedReleaseTickets;
 
     address[5] internal _queuedAttestors;
     uint64 public attestorRotationExecuteAfter;
@@ -87,6 +94,7 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
     error AttestationExpired(uint64 expiresAt);
     error CheckpointConflict(uint64 height, bytes32 stored, bytes32 got);
     error OnlyDestAdapter(address caller);
+    error ReleaseTicketConsumed(bytes32 ticketId);
     error OnlyBridgeVault(address caller);
     error AlreadyBound();
     error NotBound();
@@ -181,7 +189,9 @@ contract ThyreosCheckpointVerifier is IThyreosCheckpointVerifier, EIP712, Pausab
         bytes[] calldata signatures
     ) external whenNotPaused returns (bool) {
         if (msg.sender != destAdapter) revert OnlyDestAdapter(msg.sender);
+        if (consumedReleaseTickets[att.ticketId]) revert ReleaseTicketConsumed(att.ticketId);
         _verify(att, signatures, false);
+        consumedReleaseTickets[att.ticketId] = true;
         return true;
     }
 
