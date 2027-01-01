@@ -112,3 +112,11 @@ services:
         value: "3"
       - key: BROADCAST_RETRY_BASE_MS
         value: "200"
+      # OFAC SDN sanctions screening. Always on. The relayer refreshes the list
+      # itself every 24 hours; no cron service is needed. Config only.
+      - key: SANCTIONS_MAX_AGE_HOURS
+        value: "168"
+      - key: SANCTIONS_MIN_EVM_ADDRESSES
+        value: "50"
+      - key: SANCTIONS_REFRESH_HOURS
+        value: "24"

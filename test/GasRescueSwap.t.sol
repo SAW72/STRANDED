@@ -734,7 +734,8 @@ contract GasRescueSwapTest is Test {
         // Owner is a contract with no receive/fallback — direct ETH push would revert.
         // Wrap-and-transfer path must still succeed; donated ETH becomes WETH on owner.
         NonReceivingOwner badOwner = new NonReceivingOwner();
-        GasRescueSwap badRescue = new GasRescueSwap(address(badOwner), relayer, address(weth), address(0), _testnetChainIds());
+        GasRescueSwap badRescue =
+            new GasRescueSwap(address(badOwner), relayer, address(weth), address(0), _testnetChainIds());
 
         vm.prank(address(badOwner));
         badRescue.setEip2612Token(address(token), true);
