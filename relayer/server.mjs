@@ -38,6 +38,7 @@ import {
   schedulePointsRetry,
 } from "./points/notify.mjs";
 import { createRescueLog, orderLogSummary } from "./rescueLog.mjs";
+import { createSanctionsScreening } from "./sanctions/screening.mjs";
 import { createRescueLimiter, parseRescueLimitConfig } from "./rescueLimit.mjs";
 import {
   DEFAULT_BASE_DELAY_MS,
@@ -156,6 +157,9 @@ const killSwitch = createKillSwitch({
 });
 const idempotencyStore = createIdempotencyStore({ dataDir: DATA_DIR });
 const rescueLog = createRescueLog({ dataDir: DATA_DIR });
+// OFAC SDN screening. Loads the bundled or last refreshed list and refreshes daily.
+const sanctions = createSanctionsScreening({ dataDir: DATA_DIR, rescueLog, tokenAddress: TOKEN });
+await sanctions.start();
 
 function readUsedNonce(user, nonce) {
   return withRpcTimeout(
@@ -187,6 +191,7 @@ async function liveStatus() {
   return {
     ...(await baseLiveStatus()),
     pointsHook: pointsPushEnabled(process.env),
+    sanctions: sanctions.status(),
   };
 }
 
@@ -569,8 +574,14 @@ const server = createRelayerApp({
   adminSecret: ADMIN_SECRET,
   allowedOrigins: ALLOWED_ORIGINS,
   liveStatus,
-  buildQuote,
-  submitRescue,
+  buildQuote: async (body) => {
+    await sanctions.screenQuote(body, "POST /v1/quotes");
+    return buildQuote(body);
+  },
+  submitRescue: async (body) => {
+    await sanctions.screenRescue(body, "POST /v1/rescues");
+    return submitRescue(body);
+  },
   rescueLimiter,
   chainId: CHAIN_ID,
   trustedProxyHops: TRUSTED_PROXY_HOPS,

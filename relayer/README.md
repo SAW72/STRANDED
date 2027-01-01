@@ -107,3 +107,55 @@ Bad input is HTTP 400 with `{ "ok": false, "error": "<code>", "message": "..." }
 After simulation succeeds, `withBroadcastRetry` retries nonce-too-low, replacement-underpriced, and transient HTTP/RPC failures. viem's `BaseError.walk` takes a predicate; passing `true` throws and used to skip the retry. Contract reverts are not retried.
 
 `BROADCAST_MAX_ATTEMPTS` (default 3) and `BROADCAST_RETRY_BASE_MS` (default 200) are unchanged.
+
+
+## Sanctions screening (OFAC SDN list)
+
+The relayer checks every quote and every rescue against the digital currency addresses on the official US Treasury OFAC SDN list. This is testnet code today. It is meant to be in place before any mainnet use.
+
+**What is checked.** Before a quote is built and before a rescue is submitted, including re-quotes and retries, the relayer looks at:
+
+- the user's wallet
+- the token being rescued (including the configured default token)
+- the token destination (`to`, where the leftover tokens go)
+- the native gas destination (`nativeTo`)
+- on a rescue, the token and recipient encoded in `swapData`
+
+Address matching ignores upper and lower case for EVM addresses. The check runs on `POST /quotes`, `POST /v1/quotes` and `POST /v1/rescues`. This relayer has no bridge-out route.
+
+**What the caller sees.**
+
+| Case | HTTP | Code | Message |
+| --- | --- | --- | --- |
+| An address is on the SDN list | 403 | `sanctioned_address` | This request can't be processed. |
+| The list is missing, unreadable, corrupt, empty, suspiciously small, or older than the max age | 503 | `sanctions_list_unavailable` | Rescues are unavailable right now. Please try again later. |
+
+The 403 reply does not say which address or field matched. Each blocked attempt is appended to `$DATA_DIR/rescues.jsonl` as `sanctions_blocked` with the matched address, the list publish date, the list SHA-256 and a timestamp. No keys or signatures are logged.
+
+**Fail closed.** If the list can't be used, quotes and rescues are refused with 503. The relayer never falls back to allowing requests. `GET /health` stays HTTP 200 so the host does not restart the service, and it shows the state under `sanctions`: `available`, `reason` (for example `missing`, `corrupt`, `empty`, `too_small`, `stale`), `publishDate`, `fetchedAt`, `sourceSha256`, `evmAddressCount` and `lastRefresh`. If `available` is `false`, rescues are being refused.
+
+**Where the list comes from.** `https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.XML`. The repo ships a compact snapshot, `sanctions/sdn-snapshot.json`, with only the digital currency addresses, the publish date, the record count and the SHA-256 of the downloaded XML. The full 30 MB XML is not committed. The snapshot bundled on 2027-01-01 came from the list published 12/18/2026 and holds 127 unique EVM addresses and 4 Solana addresses. Solana addresses are stored for reference; this relayer only handles EVM addresses.
+
+**Refreshing.** The running relayer downloads the list itself at startup and every 24 hours (`SANCTIONS_REFRESH_HOURS`). A download is accepted only if it is complete SDN XML, its record count matches, it has at least `SANCTIONS_MIN_EVM_ADDRESSES` EVM addresses, and its publish date is not older than the list in use. The new snapshot is written to a temp file and renamed over `$DATA_DIR/sanctions/sdn-snapshot.json`, so a failed refresh never leaves a half-written list. If a refresh fails, the last good list stays in use until it is older than `SANCTIONS_MAX_AGE_HOURS` (default 168, seven days) since it was downloaded. After that, quotes and rescues return 503 until a refresh succeeds. Render's disk is ephemeral, so after a restart the relayer starts from the bundled snapshot and refreshes in the background.
+
+To refresh by hand from the `relayer` folder:
+
+```
+node sanctions/refresh.mjs          # download, verify, replace the snapshot
+node sanctions/refresh.mjs --check  # download and verify only, write nothing
+```
+
+The command prints the publish date, SHA-256 and address counts, and exits 1 on failure without touching the previous snapshot. No separate cron service is needed, and none was created.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SANCTIONS_MAX_AGE_HOURS` | `168` | Refuse quotes and rescues when the list was last downloaded longer ago than this. |
+| `SANCTIONS_MIN_EVM_ADDRESSES` | `50` | Treat a list with fewer EVM addresses as broken. |
+| `SANCTIONS_REFRESH_HOURS` | `24` | How often the relayer downloads the list again. |
+| `SANCTIONS_REFRESH` | on | Set `off` to stop automatic downloads (the max age still applies). |
+| `SANCTIONS_SNAPSHOT_PATH` | `$DATA_DIR/sanctions/sdn-snapshot.json` | Where refreshed snapshots are written. |
+| `SANCTIONS_SOURCE_URL` | official SDN XML URL | Override only for testing. |
+
+There is no switch to turn screening off.
+
+**Limits.** Only the OFAC SDN list is used. Other sanctions lists, IP or country blocking, and screening of indirect exposure (for example funds that passed through a listed address) are not included.
