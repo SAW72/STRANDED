@@ -53,7 +53,10 @@ contract DeployGasRescueSwap is Script {
         );
 
         vm.startBroadcast(deployerKey);
-        GasRescueSwap rescue = new GasRescueSwap(deployer, relayer, weth, permit2);
+        uint256[] memory testnetChains = new uint256[](2);
+        testnetChains[0] = 84_532;
+        testnetChains[1] = 421_614;
+        GasRescueSwap rescue = new GasRescueSwap(deployer, relayer, weth, permit2, testnetChains);
 
         address router = vm.envOr("ROUTER_ADDRESS", address(0));
         if (router != address(0)) {

@@ -1,7 +1,8 @@
 import http from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { clientIp } from "./clientIp.mjs";
-import { ARB_SEPOLIA_ONLY, INVALID_JSON_MESSAGE, RELAYER_PAUSED_MESSAGE, fail, toPublicError } from "./httpError.mjs";
+import { wrongChainMessage } from "./chains.mjs";
+import { INVALID_JSON_MESSAGE, RELAYER_PAUSED_MESSAGE, fail, toPublicError } from "./httpError.mjs";
 import { RELAYER_PAUSED } from "./killSwitch.mjs";
 import { parseQuoteBody, parseRescueUser } from "./quoteRequest.mjs";
 import { errorFromLimit } from "./rescueLimit.mjs";
@@ -223,7 +224,7 @@ export function createRelayerApp(deps) {
           const body = await readBody(req);
           const parsed = parseQuoteBody(body, { defaultChainId });
           if (parsed.chainId !== defaultChainId) {
-            throw fail(400, "wrong_chain", ARB_SEPOLIA_ONLY);
+            throw fail(400, "wrong_chain", wrongChainMessage(defaultChainId));
           }
           if (refuseIfPaused(res, req, defaultChainId)) return;
           if (limiter) {
@@ -250,7 +251,7 @@ export function createRelayerApp(deps) {
           if (hasOrderChainId) {
             const orderChainId = Number(rawOrderChainId);
             if (!Number.isInteger(orderChainId) || orderChainId !== defaultChainId) {
-              throw fail(400, "wrong_chain", ARB_SEPOLIA_ONLY);
+              throw fail(400, "wrong_chain", wrongChainMessage(defaultChainId));
             }
           }
           if (refuseIfPaused(res, req, defaultChainId)) return;

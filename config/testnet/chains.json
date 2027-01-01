@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "networkMode": "testnet",
+  "note": "Testnet-only chain IDs, kept completely separate from config/mainnet/allowlist.json.",
+  "chains": {
+    "84532": {
+      "chainId": 84532,
+      "name": "Base Sepolia"
+    },
+    "421614": {
+      "chainId": 421614,
+      "name": "Arbitrum Sepolia"
+    }
+  }
+}

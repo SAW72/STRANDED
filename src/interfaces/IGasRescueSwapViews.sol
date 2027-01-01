@@ -15,6 +15,10 @@ interface IGasRescueSwapViews {
     function weth() external view returns (address);
     function permit2() external view returns (address);
     function permit2Enabled() external view returns (bool);
+    function dustRecipient() external view returns (address);
+    function allowedChains(
+        uint256 chainId
+    ) external view returns (bool);
     function relayers(
         address relayer
     ) external view returns (bool);

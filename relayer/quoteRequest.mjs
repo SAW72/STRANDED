@@ -1,5 +1,5 @@
+import { wrongChainMessage } from "./chains.mjs";
 import {
-  ARB_SEPOLIA_ONLY,
   INVALID_AMOUNT_MESSAGE,
   INVALID_JSON_MESSAGE,
   INVALID_TOKEN_ADDRESS_MESSAGE,
@@ -85,11 +85,11 @@ export function parseQuoteBody(body, opts = {}) {
   if (body.chainId !== undefined && body.chainId !== null && body.chainId !== "") {
     const n = Number(body.chainId);
     if (!Number.isInteger(n) || n !== 421614) {
-      throw fail(400, "wrong_chain", ARB_SEPOLIA_ONLY);
+      throw fail(400, "wrong_chain", wrongChainMessage(defaultChainId));
     }
     chainId = n;
   } else if (defaultChainId !== 421614) {
-    throw fail(400, "wrong_chain", ARB_SEPOLIA_ONLY);
+    throw fail(400, "wrong_chain", wrongChainMessage(defaultChainId));
   }
 
   return {

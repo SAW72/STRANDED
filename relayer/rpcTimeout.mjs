@@ -1,4 +1,4 @@
-import { http as viemHttp } from "viem";
+import { fallback as viemFallback, http as viemHttp } from "viem";
 
 export const DEFAULT_RPC_TIMEOUT_MS = 3500;
 export const DEFAULT_HEALTH_RPC_TIMEOUT_MS = 2500;
@@ -152,4 +152,84 @@ export function createLiveStatus(deps) {
       };
     }
   };
+}
+
+/**
+ * Redact path/query from an RPC URL so API keys in endpoint paths are never logged.
+ * @param {string} rawUrl
+ */
+export function redactRpcUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl));
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return "<invalid-rpc-url>";
+  }
+}
+
+/**
+ * Parse one or more RPC URLs from RPC_URLS, RPC_URL, and RPC_FALLBACK_URLS.
+ * Deduplicates while preserving priority order. Never embeds secrets.
+ * @param {Record<string, string | undefined>} [env]
+ * @param {{ defaultUrl?: string }} [opts]
+ * @returns {string[]}
+ */
+export function parseRpcUrls(env = {}, opts = {}) {
+  const candidates = [];
+  const pushList = (raw) => {
+    for (const part of String(raw ?? "").split(",")) {
+      const trimmed = part.trim();
+      if (trimmed) candidates.push(trimmed);
+    }
+  };
+  pushList(env.RPC_URLS);
+  pushList(env.RPC_URL);
+  pushList(env.RPC_FALLBACK_URLS);
+
+  if (candidates.length === 0 && opts.defaultUrl) {
+    candidates.push(String(opts.defaultUrl).trim());
+  }
+
+  const seen = new Set();
+  const out = [];
+  for (const url of candidates) {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new Error(`Invalid RPC URL in configuration: ${redactRpcUrl(url)}`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`RPC URL must use http or https: ${redactRpcUrl(url)}`);
+    }
+    if (!seen.has(url)) {
+      seen.add(url);
+      out.push(url);
+    }
+  }
+  if (out.length === 0) {
+    throw new Error("At least one RPC URL is required (set RPC_URLS or RPC_URL).");
+  }
+  return out;
+}
+
+/**
+ * Build a failover viem transport across multiple bounded RPC endpoints.
+ * Falls back to the single bounded transport when only one URL is configured.
+ * @param {string | readonly string[]} rpcUrls
+ * @param {{ timeoutMs?: number, fetchOptions?: RequestInit }} [opts]
+ */
+export function createFailoverTransport(rpcUrls, opts = {}) {
+  const urls = Array.isArray(rpcUrls) ? rpcUrls : [rpcUrls];
+  if (urls.length === 0) {
+    throw new Error("createFailoverTransport requires at least one RPC URL");
+  }
+  if (urls.length === 1) {
+    return createBoundedTransport(urls[0], opts);
+  }
+  const transports = urls.map((url) => createBoundedTransport(url, opts));
+  return viemFallback(transports, {
+    rank: false,
+    retryCount: 0,
+  });
 }

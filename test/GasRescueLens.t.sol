@@ -44,7 +44,7 @@ contract GasRescueLensTest is Test {
 
         weth = new MockWETH();
         router = new MockSwapRouter();
-        rescue = new GasRescueSwap(owner, relayer, address(weth), address(0));
+        rescue = new GasRescueSwap(owner, relayer, address(weth), address(0), _testnetChainIds());
         token = new MockERC20Permit("Mock USD", "mUSD");
         token.mint(user, 1000 ether);
 
@@ -197,7 +197,7 @@ contract GasRescueLensTest is Test {
 
     function test_baseSepolia_constructorOk() public {
         vm.chainId(BASE_SEPOLIA_CHAIN_ID);
-        GasRescueSwap baseRescue = new GasRescueSwap(owner, relayer, address(weth), address(0));
+        GasRescueSwap baseRescue = new GasRescueSwap(owner, relayer, address(weth), address(0), _testnetChainIds());
         GasRescueLens baseLens = new GasRescueLens(address(baseRescue));
         assertEq(address(baseLens.swap()), address(baseRescue));
         assertEq(baseLens.status().chainId, BASE_SEPOLIA_CHAIN_ID);
@@ -226,7 +226,7 @@ contract GasRescueLensTest is Test {
         MockPermit2 impl = new MockPermit2();
         vm.etch(canonical, address(impl).code);
 
-        GasRescueSwap wired = new GasRescueSwap(owner, relayer, address(weth), canonical);
+        GasRescueSwap wired = new GasRescueSwap(owner, relayer, address(weth), canonical, _testnetChainIds());
         vm.startPrank(owner);
         wired.setEip2612Token(address(token), true);
         wired.setRouterAllowed(address(router), true);
@@ -406,4 +406,10 @@ contract GasRescueLensPermit2GuardTest is Test {
         // GasRescueLens has no setPermit2 / setPermit2Enabled. Permit2 stays a Swap owner toggle.
         assertEq(bytes4(keccak256("setPermit2Enabled(bool)")), bytes4(0x78a8efd1));
     }
+}
+
+function _testnetChainIds() pure returns (uint256[] memory ids) {
+    ids = new uint256[](2);
+    ids[0] = 84_532;
+    ids[1] = 421_614;
 }

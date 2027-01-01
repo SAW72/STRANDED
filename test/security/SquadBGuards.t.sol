@@ -42,7 +42,7 @@ contract SquadBGuardsTest is Test {
         harness = new GasRescue(owner, relayer);
 
         weth = new MockWETH();
-        swap = new GasRescueSwap(owner, relayer, address(weth), address(0));
+        swap = new GasRescueSwap(owner, relayer, address(weth), address(0), _testnetChainIds());
 
         vm.chainId(ARB_SEPOLIA);
         mockSwap = new MockGasRescueSwap();
@@ -574,4 +574,10 @@ contract SquadBGuardsTest is Test {
         vm.prank(caller);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, caller));
     }
+}
+
+function _testnetChainIds() pure returns (uint256[] memory ids) {
+    ids = new uint256[](2);
+    ids[0] = 84_532;
+    ids[1] = 421_614;
 }
