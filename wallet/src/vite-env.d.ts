@@ -15,6 +15,8 @@ interface ImportMetaEnv {
   readonly VITE_ARB_SEPOLIA_RPC_URL?: string;
   /** Public points API origin. Unset → labelled example data, no network. */
   readonly VITE_POINTS_API_URL?: string;
+  /** "mainnet" hides the testnet demo and faucet UI. Unset or "testnet" keeps it. */
+  readonly VITE_STRANDED_BUILD_TARGET?: string;
 }
 
 interface ImportMeta {

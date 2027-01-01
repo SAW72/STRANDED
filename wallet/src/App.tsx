@@ -135,6 +135,8 @@ import {
 } from "./StrandedCelebration";
 import { SdemoFaucetCard } from "./SdemoFaucetCard";
 import { WalletPicker } from "./WalletPicker";
+import { showTestnetDemoUi } from "./buildTarget";
+import { DisclaimerPlaceholder, UnauditedLabel } from "./UnauditedNotice";
 import "./stranded.css";
 
 function ReviewRow({
@@ -165,6 +167,7 @@ function RescueApp() {
   selectedChainRef.current = selectedChainId;
   const signEntry = useRef(false);
   const relayer = relayerUrl(selectedChainId);
+  const testnetDemoUi = showTestnetDemoUi();
   const useFixture = !relayer;
 
   const rescue = gasRescueAddress(selectedChainId);
@@ -609,12 +612,14 @@ function RescueApp() {
       <p className="points-nav">
         <a href="/points">{POINTS_NAV_LABEL}</a>
       </p>
-      <p className="demo-banner" role="note" data-testid="demo-banner">
-        {unreadCopy ?? demoBannerText(demoSymbol)}
-      </p>
+      {testnetDemoUi && (
+        <p className="demo-banner" role="note" data-testid="demo-banner">
+          {unreadCopy ?? demoBannerText(demoSymbol)}
+        </p>
+      )}
       <StrandedCelebration kind={celebration} onDone={() => setCelebration(null)} />
-      <StrandedHero onPlay={() => setCelebration("rescue")} />
-      <RescueGuide />
+      <UnauditedLabel place="before-connect" />
+      <DisclaimerPlaceholder />
 
       <section className="card" id="rescue">
         <h2>1. Network</h2>
@@ -679,7 +684,10 @@ function RescueApp() {
         {connectError && !pickerOpen && <p className="danger">{connectErrorMessage(connectError)}</p>}
       </section>
 
-      <SdemoFaucetCard />
+      {testnetDemoUi && <SdemoFaucetCard />}
+
+      <StrandedHero onPlay={() => setCelebration("rescue")} />
+      {testnetDemoUi && <RescueGuide />}
 
       <WalletPicker
         open={pickerOpen}
@@ -736,9 +744,11 @@ function RescueApp() {
         <button className="btn" type="button" disabled={tokenBalance === undefined || useFixture} onClick={() => void fillMax()}>
           Use full balance
         </button>
-        <p className="token-disclosure" data-testid="token-disclosure">
-          {unreadCopy ?? tokenDisclosure(demoSymbol, selectedChainId)}
-        </p>
+        {testnetDemoUi && (
+          <p className="token-disclosure" data-testid="token-disclosure">
+            {unreadCopy ?? tokenDisclosure(demoSymbol, selectedChainId)}
+          </p>
+        )}
       </section>
 
       {receipt ? (
@@ -950,6 +960,7 @@ function RescueApp() {
             You are signing a sample Order. It is not a live Relayer quote.
           </p>
         )}
+        <UnauditedLabel place="before-sign" />
         <button
           className="btn btn-primary"
           type="button"
