@@ -10,9 +10,10 @@
 import { parseSanctionsConfig, refreshSnapshot } from "./screening.mjs";
 
 const dryRun = process.argv.includes("--check");
-const config = parseSanctionsConfig(process.env, { dataDir: process.env.DATA_DIR || "./data" });
+let config;
 
 try {
+  config = parseSanctionsConfig(process.env, { dataDir: process.env.DATA_DIR || "./data" });
   const snapshot = await refreshSnapshot({ config, dryRun });
   console.log(
     JSON.stringify({
@@ -30,6 +31,6 @@ try {
   );
 } catch (err) {
   const reason = err && err.reason ? `parse_${err.reason}` : String((err && err.message) || "refresh_failed").slice(0, 120);
-  console.error(JSON.stringify({ ok: false, error: reason, kept: config.snapshotPath }));
+  console.error(JSON.stringify({ ok: false, error: reason, kept: config ? config.snapshotPath : null }));
   process.exit(1);
 }

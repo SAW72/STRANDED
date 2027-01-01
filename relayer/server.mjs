@@ -38,7 +38,7 @@ import {
   schedulePointsRetry,
 } from "./points/notify.mjs";
 import { createRescueLog, orderLogSummary } from "./rescueLog.mjs";
-import { createSanctionsScreening } from "./sanctions/screening.mjs";
+import { assertFeeRecipient, createSanctionsScreening } from "./sanctions/screening.mjs";
 import { createRescueLimiter, parseRescueLimitConfig } from "./rescueLimit.mjs";
 import {
   DEFAULT_BASE_DELAY_MS,
@@ -376,6 +376,8 @@ async function submitRescue(body) {
     if (order.router.toLowerCase() !== ROUTER.toLowerCase()) {
       throw fail(400, "router_not_allowed", ROUTER_NOT_ALLOWED_MESSAGE);
     }
+    assertFeeRecipient(order, FEE_TO);
+    order.feeTo = FEE_TO.trim();
     const args = [
       order,
       body.orderSignature,

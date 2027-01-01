@@ -119,7 +119,12 @@ The relayer checks every quote and every rescue against the digital currency add
 - the token being rescued (including the configured default token)
 - the token destination (`to`, where the leftover tokens go)
 - the native gas destination (`nativeTo`)
+- on a rescue, the fee recipient (`order.feeTo`)
 - on a rescue, the token and recipient encoded in `swapData`
+
+On `POST /v1/rescues`, `order.feeTo` must match the relayer's configured `FEE_TO`, ignoring letter case. A different or missing fee recipient returns HTTP 400 `fee_recipient_mismatch`. If `FEE_TO` is unset or invalid, submits return HTTP 503 `fee_recipient_unavailable` (the server also refuses to start without `FEE_TO`). This pins only where the fee goes. The fee amount and its calculation are unchanged.
+
+`swapData` may use upper or lower case hex, including the `0x` prefix. It must be a complete `swapExact` call. Unreadable data returns HTTP 400 `invalid_swap_data`, and any other function returns HTTP 400 `unsupported_swap_data`. When `swapData` is omitted, the relayer builds it from the screened order fields.
 
 Address matching ignores upper and lower case for EVM addresses. The check runs on `POST /quotes`, `POST /v1/quotes` and `POST /v1/rescues`. This relayer has no bridge-out route.
 
@@ -127,6 +132,9 @@ Address matching ignores upper and lower case for EVM addresses. The check runs 
 
 | Case | HTTP | Code | Message |
 | --- | --- | --- | --- |
+| `order.feeTo` is not the configured `FEE_TO` | 400 | `fee_recipient_mismatch` | The fee recipient doesn't match this quote. Please get a new quote and try again. |
+| `swapData` can't be decoded | 400 | `invalid_swap_data` | The swap data isn't valid. Please get a new quote and try again. |
+| `swapData` is not `swapExact` | 400 | `unsupported_swap_data` | This swap type isn't supported. Please get a new quote and try again. |
 | An address is on the SDN list | 403 | `sanctioned_address` | This request can't be processed. |
 | The list is missing, unreadable, corrupt, empty, suspiciously small, or older than the max age | 503 | `sanctions_list_unavailable` | Rescues are unavailable right now. Please try again later. |
 
@@ -137,6 +145,8 @@ The 403 reply does not say which address or field matched. Each blocked attempt 
 **Where the list comes from.** `https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.XML`. The repo ships a compact snapshot, `sanctions/sdn-snapshot.json`, with only the digital currency addresses, the publish date, the record count and the SHA-256 of the downloaded XML. The full 30 MB XML is not committed. The snapshot bundled on 2027-01-01 came from the list published 12/18/2026 and holds 127 unique EVM addresses and 4 Solana addresses. Solana addresses are stored for reference; this relayer only handles EVM addresses.
 
 **Refreshing.** The running relayer downloads the list itself at startup and every 24 hours (`SANCTIONS_REFRESH_HOURS`). A download is accepted only if it is complete SDN XML, its record count matches, it has at least `SANCTIONS_MIN_EVM_ADDRESSES` EVM addresses, and its publish date is not older than the list in use. The new snapshot is written to a temp file and renamed over `$DATA_DIR/sanctions/sdn-snapshot.json`, so a failed refresh never leaves a half-written list. If a refresh fails, the last good list stays in use until it is older than `SANCTIONS_MAX_AGE_HOURS` (default 168, seven days) since it was downloaded. After that, quotes and rescues return 503 until a refresh succeeds. Render's disk is ephemeral, so after a restart the relayer starts from the bundled snapshot and refreshes in the background.
+
+`SANCTIONS_SOURCE_URL` must be HTTPS on `sanctionslistservice.ofac.treas.gov`. Any other value stops the relayer at startup and makes a manual refresh exit with an error. Automatic redirects are disabled. The official OFAC service redirects its download to OFAC's published-file storage, `https://wc2h-sls-prod-public-published.s3.us-gov-west-1.amazonaws.com/Published/...`, so the relayer allows that one redirect only and refuses every other redirect.
 
 To refresh by hand from the `relayer` folder:
 
@@ -154,7 +164,7 @@ The command prints the publish date, SHA-256 and address counts, and exits 1 on 
 | `SANCTIONS_REFRESH_HOURS` | `24` | How often the relayer downloads the list again. |
 | `SANCTIONS_REFRESH` | on | Set `off` to stop automatic downloads (the max age still applies). |
 | `SANCTIONS_SNAPSHOT_PATH` | `$DATA_DIR/sanctions/sdn-snapshot.json` | Where refreshed snapshots are written. |
-| `SANCTIONS_SOURCE_URL` | official SDN XML URL | Override only for testing. |
+| `SANCTIONS_SOURCE_URL` | official SDN XML URL | Only HTTPS URLs on `sanctionslistservice.ofac.treas.gov` are accepted. |
 
 There is no switch to turn screening off.
 

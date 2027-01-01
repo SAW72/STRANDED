@@ -1,7 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { decodeFunctionData } from "viem";
+import { decodeFunctionData, encodeFunctionData, toFunctionSelector } from "viem";
 import { fail } from "../httpError.mjs";
 import {
   OFAC_SDN_XML_URL,
@@ -24,6 +24,32 @@ export const BUNDLED_SNAPSHOT = fileURLToPath(new URL("./sdn-snapshot.json", imp
 const HOUR_MS = 60 * 60 * 1000;
 const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
+const OFAC_HOST = "sanctionslistservice.ofac.treas.gov";
+// The official OFAC download answers GET with one redirect to OFAC's published-file storage.
+const OFAC_PUBLISHED_HOST = "wc2h-sls-prod-public-published.s3.us-gov-west-1.amazonaws.com";
+
+function isHttpsHost(value, host) {
+  if (typeof value !== "string") return null;
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.hostname !== host || url.port || url.username || url.password) return null;
+  return url;
+}
+
+/** Only the official OFAC HTTPS service may be configured as the list source. */
+export function assertOfficialSourceUrl(value) {
+  const url = isHttpsHost(value, OFAC_HOST);
+  if (!url || url.hash) {
+    const err = new Error("SANCTIONS_SOURCE_URL must be https on sanctionslistservice.ofac.treas.gov.");
+    err.code = "sanctions_source_url_invalid";
+    throw err;
+  }
+  return value;
+}
 
 const SWAP_DATA_ABI = [
   {
@@ -55,7 +81,7 @@ export function parseSanctionsConfig(env = process.env, { dataDir = "./data" } =
   return {
     snapshotPath: String(env.SANCTIONS_SNAPSHOT_PATH || "").trim() || join(dataDir, "sanctions", "sdn-snapshot.json"),
     bundledPath: String(env.SANCTIONS_BUNDLED_SNAPSHOT || "").trim() || BUNDLED_SNAPSHOT,
-    sourceUrl: String(env.SANCTIONS_SOURCE_URL || "").trim() || OFAC_SDN_XML_URL,
+    sourceUrl: assertOfficialSourceUrl(String(env.SANCTIONS_SOURCE_URL || "").trim() || OFAC_SDN_XML_URL),
     maxAgeMs: positiveNumber(env.SANCTIONS_MAX_AGE_HOURS, DEFAULT_MAX_AGE_HOURS) * HOUR_MS,
     minEvmAddresses: Math.floor(positiveNumber(env.SANCTIONS_MIN_EVM_ADDRESSES, DEFAULT_MIN_EVM_ADDRESSES)),
     refreshIntervalMs: Math.min(refreshHours, 24 * 7) * HOUR_MS,
@@ -69,15 +95,55 @@ function evmOrNull(value) {
   return EVM_ADDRESS.test(s) ? s.toLowerCase() : null;
 }
 
+const SWAP_EXACT_SELECTOR = toFunctionSelector(SWAP_DATA_ABI[0]).toLowerCase();
+
+function invalidSwapData() {
+  return fail(400, "invalid_swap_data", "The swap data isn't valid. Please get a new quote and try again.");
+}
+
+/** Decode swapExact calldata for screening. Any other or unreadable calldata is refused. */
 function decodeSwapDataAddresses(swapData) {
-  if (typeof swapData !== "string" || !/^0x[0-9a-fA-F]*$/.test(swapData) || swapData.length < 10) return [];
+  // When omitted, server.mjs builds swapData from the order fields, which are screened.
+  if (swapData === undefined || swapData === null || swapData === "") return [];
+  if (typeof swapData !== "string") throw invalidSwapData();
+  const data = swapData.toLowerCase();
+  if (!/^0x[0-9a-f]+$/.test(data) || data.length < 10 || (data.length - 2) % 2 !== 0) throw invalidSwapData();
+  if (data.slice(0, 10) !== SWAP_EXACT_SELECTOR) {
+    throw fail(400, "unsupported_swap_data", "This swap type isn't supported. Please get a new quote and try again.");
+  }
   try {
-    const decoded = decodeFunctionData({ abi: SWAP_DATA_ABI, data: /** @type {`0x${string}`} */ (swapData) });
+    const decoded = decodeFunctionData({ abi: SWAP_DATA_ABI, data: /** @type {`0x${string}`} */ (data) });
+    if (decoded.functionName !== "swapExact" || !decoded.args) throw new Error("not swapExact");
+    // Reject dirty padding and trailing bytes, so the screened addresses are exactly the encoded ones.
+    const canonical = encodeFunctionData({
+      abi: SWAP_DATA_ABI,
+      functionName: "swapExact",
+      args: [decoded.args[0], decoded.args[1], decoded.args[2]],
+    });
+    if (canonical.toLowerCase() !== data) throw new Error("noncanonical swapData");
     return [decoded.args[0], decoded.args[2]];
   } catch {
-    return [];
+    throw invalidSwapData();
   }
 }
+
+/**
+ * The parsed order must pay the rescue fee to the relayer's configured FEE_TO.
+ * Refuses every submit when FEE_TO is unset or not an address.
+ * @param {{ feeTo?: unknown }} order
+ * @param {unknown} configuredFeeTo
+ */
+export function assertFeeRecipient(order, configuredFeeTo) {
+  const expected = typeof configuredFeeTo === "string" ? evmOrNull(configuredFeeTo) : null;
+  if (!expected) {
+    throw fail(503, "fee_recipient_unavailable", "Rescues are unavailable right now. Please try again later.");
+  }
+  const actual = order && typeof order.feeTo === "string" ? evmOrNull(order.feeTo) : null;
+  if (!actual || actual !== expected) {
+    throw fail(400, "fee_recipient_mismatch", "The fee recipient doesn't match this quote. Please get a new quote and try again.");
+  }
+}
+
 
 /**
  * Every address a quote touches: the user, the token, and both destinations.
@@ -92,8 +158,8 @@ export function quoteAddresses(body, { tokenAddress } = {}) {
 
 /**
  * Every address a rescue submission touches: order user, token, both
- * destinations (token remainder and native gas), plus the token and recipient
- * encoded in swapData.
+ * destinations (token remainder and native gas), the fee recipient, plus the token
+ * and recipient encoded in swapData.
  */
 export function rescueAddresses(body, { tokenAddress } = {}) {
   const b = body && typeof body === "object" ? body : {};
@@ -103,6 +169,7 @@ export function rescueAddresses(body, { tokenAddress } = {}) {
     order.tokenIn ?? b.tokenIn,
     order.to,
     order.nativeTo,
+    order.feeTo,
     tokenAddress,
     ...decodeSwapDataAddresses(b.swapData),
   ];
@@ -133,11 +200,34 @@ export async function refreshSnapshot(opts = {}) {
   const config = opts.config || parseSanctionsConfig(opts.env || process.env, { dataDir: opts.dataDir });
   const fetchImpl = opts.fetchImpl || globalThis.fetch;
   const now = opts.now || Date.now;
-  const res = await fetchImpl(config.sourceUrl, {
-    redirect: "follow",
+  const sourceUrl = assertOfficialSourceUrl(config.sourceUrl);
+  const request = {
+    redirect: /** @type {RequestRedirect} */ ("manual"),
     signal: AbortSignal.timeout(config.downloadTimeoutMs),
     headers: { "user-agent": "stranded-relayer-sanctions-refresh/1.0", accept: "text/xml,application/xml" },
-  });
+  };
+  const isRedirect = (r) => Boolean(r && (r.status === 0 || r.type === "opaqueredirect" || (r.status >= 300 && r.status < 400)));
+  const discard = async (r) => {
+    if (r && r.body && typeof r.body.cancel === "function") await r.body.cancel().catch(() => {});
+  };
+  let res = await fetchImpl(sourceUrl, request);
+  if (isRedirect(res)) {
+    const location = res.headers && typeof res.headers.get === "function" ? res.headers.get("location") : null;
+    let target = null;
+    try {
+      target = location ? isHttpsHost(new URL(location, sourceUrl).href, OFAC_PUBLISHED_HOST) : null;
+    } catch {
+      target = null;
+    }
+    await discard(res);
+    if (!target || !target.pathname.startsWith("/Published/")) throw new Error("download_redirect_refused");
+    res = await fetchImpl(target.href, request);
+    if (isRedirect(res)) {
+      await discard(res);
+      throw new Error("download_redirect_refused");
+    }
+  }
+  if (res && res.redirected) throw new Error("download_redirect_refused");
   if (!res || !res.ok) throw new Error(`download_failed_http_${res ? res.status : "none"}`);
   const bytes = Buffer.from(await res.arrayBuffer());
   if (bytes.length > MAX_DOWNLOAD_BYTES) throw new Error("download_too_large");
@@ -160,6 +250,7 @@ export async function refreshSnapshot(opts = {}) {
  */
 export function createSanctionsScreening(opts = {}) {
   const config = opts.config || parseSanctionsConfig(opts.env || process.env, { dataDir: opts.dataDir });
+  assertOfficialSourceUrl(config.sourceUrl);
   const now = opts.now || Date.now;
   const log = opts.log || ((...args) => console.error(...args));
   const rescueLog = opts.rescueLog || null;
