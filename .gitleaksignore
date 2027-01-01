@@ -57,3 +57,5 @@ a33cd3cee72bf06c8032b282664f51288369e18d:src/GasRescueLens.sol:generic-api-key:3
 2e3745f11737f0312d4d60b0d4afaff8c606b085:relayer/.env.example:generic-api-key:6
 2e3745f11737f0312d4d60b0d4afaff8c606b085:wallet/src/lib/fixture.ts:generic-api-key:15
 2e3745f11737f0312d4d60b0d4afaff8c606b085:wallet/src/lib/fixture.ts:generic-api-key:24
+e3892a070edc1bb00e998eb5aa9bd495d06b2ddf:relayer/.env.mainnet.example:generic-api-key:19
+e3892a070edc1bb00e998eb5aa9bd495d06b2ddf:script/mainnet/MainnetAllowlist.sol:generic-api-key:54
