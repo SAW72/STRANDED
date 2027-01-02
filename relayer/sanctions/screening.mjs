@@ -63,6 +63,27 @@ const SWAP_DATA_ABI = [
     ],
     outputs: [],
   },
+  {
+    type: "function",
+    name: "exactInputSingle",
+    stateMutability: "payable",
+    inputs: [
+      {
+        name: "params",
+        type: "tuple",
+        components: [
+          { name: "tokenIn", type: "address" },
+          { name: "tokenOut", type: "address" },
+          { name: "fee", type: "uint24" },
+          { name: "recipient", type: "address" },
+          { name: "amountIn", type: "uint256" },
+          { name: "amountOutMinimum", type: "uint256" },
+          { name: "sqrtPriceLimitX96", type: "uint160" },
+        ],
+      },
+    ],
+    outputs: [{ name: "amountOut", type: "uint256" }],
+  },
 ];
 
 function positiveNumber(raw, fallback) {
@@ -96,32 +117,59 @@ function evmOrNull(value) {
 }
 
 const SWAP_EXACT_SELECTOR = toFunctionSelector(SWAP_DATA_ABI[0]).toLowerCase();
+const EXACT_INPUT_SINGLE_SELECTOR = toFunctionSelector(SWAP_DATA_ABI[1]).toLowerCase();
 
 function invalidSwapData() {
   return fail(400, "invalid_swap_data", "The swap data isn't valid. Please get a new quote and try again.");
 }
 
-/** Decode swapExact calldata for screening. Any other or unreadable calldata is refused. */
+/**
+ * Decode supported swap calldata (demo swapExact or Uniswap V3 SwapRouter02 exactInputSingle)
+ * for sanctions screening. Any unknown selector or unreadable/noncanonical calldata is refused.
+ */
 function decodeSwapDataAddresses(swapData) {
   // When omitted, server.mjs builds swapData from the order fields, which are screened.
   if (swapData === undefined || swapData === null || swapData === "") return [];
   if (typeof swapData !== "string") throw invalidSwapData();
   const data = swapData.toLowerCase();
   if (!/^0x[0-9a-f]+$/.test(data) || data.length < 10 || (data.length - 2) % 2 !== 0) throw invalidSwapData();
-  if (data.slice(0, 10) !== SWAP_EXACT_SELECTOR) {
+  const selector = data.slice(0, 10);
+  if (selector !== SWAP_EXACT_SELECTOR && selector !== EXACT_INPUT_SINGLE_SELECTOR) {
     throw fail(400, "unsupported_swap_data", "This swap type isn't supported. Please get a new quote and try again.");
   }
   try {
     const decoded = decodeFunctionData({ abi: SWAP_DATA_ABI, data: /** @type {`0x${string}`} */ (data) });
-    if (decoded.functionName !== "swapExact" || !decoded.args) throw new Error("not swapExact");
-    // Reject dirty padding and trailing bytes, so the screened addresses are exactly the encoded ones.
+    if (selector === SWAP_EXACT_SELECTOR) {
+      if (decoded.functionName !== "swapExact" || !decoded.args) throw new Error("not swapExact");
+      const canonical = encodeFunctionData({
+        abi: SWAP_DATA_ABI,
+        functionName: "swapExact",
+        args: [decoded.args[0], decoded.args[1], decoded.args[2]],
+      });
+      if (canonical.toLowerCase() !== data) throw new Error("noncanonical swapData");
+      return [decoded.args[0], decoded.args[2]];
+    }
+    if (decoded.functionName !== "exactInputSingle" || !decoded.args || !decoded.args[0]) {
+      throw new Error("not exactInputSingle");
+    }
+    const p = decoded.args[0];
     const canonical = encodeFunctionData({
       abi: SWAP_DATA_ABI,
-      functionName: "swapExact",
-      args: [decoded.args[0], decoded.args[1], decoded.args[2]],
+      functionName: "exactInputSingle",
+      args: [
+        {
+          tokenIn: p.tokenIn,
+          tokenOut: p.tokenOut,
+          fee: p.fee,
+          recipient: p.recipient,
+          amountIn: p.amountIn,
+          amountOutMinimum: p.amountOutMinimum,
+          sqrtPriceLimitX96: p.sqrtPriceLimitX96,
+        },
+      ],
     });
-    if (canonical.toLowerCase() !== data) throw new Error("noncanonical swapData");
-    return [decoded.args[0], decoded.args[2]];
+    if (canonical.toLowerCase() !== data) throw new Error("noncanonical exactInputSingle");
+    return [p.tokenIn, p.tokenOut, p.recipient];
   } catch {
     throw invalidSwapData();
   }

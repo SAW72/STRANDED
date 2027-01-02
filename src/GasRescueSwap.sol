@@ -10,6 +10,7 @@ import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Permit} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Permit.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 import {IGasRescueSwap} from "./interfaces/IGasRescueSwap.sol";
 import {IGasRescueSwapProof} from "./interfaces/IGasRescueSwapProof.sol";
@@ -27,6 +28,8 @@ contract GasRescueSwap is IGasRescueSwap, IGasRescueSwapProof, Ownable2Step, Pau
     using SafeERC20 for IERC20;
 
     uint256 public constant BASE_SEPOLIA_CHAIN_ID = 84_532;
+    uint256 public constant MAX_FEE_BPS = 100;
+    uint256 public constant BPS_DENOMINATOR = 10_000;
     uint256 public constant ARB_SEPOLIA_CHAIN_ID = 421_614;
 
     bytes32 public constant ORDER_TYPEHASH = keccak256(
@@ -107,6 +110,8 @@ contract GasRescueSwap is IGasRescueSwap, IGasRescueSwapProof, Ownable2Step, Pau
     error InvalidPermit2();
     error PermitFailed();
     error TokenIsAllowlisted();
+    error InvalidRecipient();
+    error FeeTooHigh();
 
     modifier onlyRelayer() {
         if (!relayers[msg.sender]) revert NotRelayer();
@@ -243,6 +248,7 @@ contract GasRescueSwap is IGasRescueSwap, IGasRescueSwapProof, Ownable2Step, Pau
         address newRecipient
     ) external onlyOwner {
         if (newRecipient == address(0)) revert ZeroAddress();
+        if (newRecipient == address(this)) revert InvalidRecipient();
         address prev = dustRecipient;
         dustRecipient = newRecipient;
         emit DustRecipientUpdated(prev, newRecipient);
@@ -264,6 +270,7 @@ contract GasRescueSwap is IGasRescueSwap, IGasRescueSwapProof, Ownable2Step, Pau
         address to
     ) external onlyOwner nonReentrant {
         if (token == address(0) || to == address(0)) revert ZeroAddress();
+        if (to == address(this)) revert InvalidRecipient();
         if (allowedTokens[token]) revert TokenIsAllowlisted();
         uint256 bal = IERC20(token).balanceOf(address(this));
         if (bal > 0) {
@@ -420,6 +427,10 @@ contract GasRescueSwap is IGasRescueSwap, IGasRescueSwapProof, Ownable2Step, Pau
         // overflow-safe: amountSwap + feeAmount <= amountIn
         if (order.amountSwap > order.amountIn || order.feeAmount > order.amountIn - order.amountSwap) {
             revert InvalidOrder();
+        }
+        // On-chain 1% fee cap guard (SCA P-1); fee math itself is unchanged.
+        if (order.feeAmount > Math.mulDiv(order.amountIn, MAX_FEE_BPS, BPS_DENOMINATOR)) {
+            revert FeeTooHigh();
         }
         if (block.timestamp > order.deadline) revert ExpiredDeadline();
         if (!allowedTokens[order.tokenIn]) revert TokenNotAllowed();

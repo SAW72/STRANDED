@@ -86,8 +86,8 @@ contract GasRescueSwapTest is Test {
         vm.prank(relayer);
         rescue.rescueWithPermit(order, orderSig, v, r, s, swapData);
 
-        assertEq(token.balanceOf(feeTo), 3 ether, "feeAmount in tokenIn to feeTo");
-        assertEq(token.balanceOf(moveOut), 87 ether, "remainder ERC20 to `to`");
+        assertEq(token.balanceOf(feeTo), 1 ether, "feeAmount in tokenIn to feeTo");
+        assertEq(token.balanceOf(moveOut), 89 ether, "remainder ERC20 to `to`");
         assertEq(token.balanceOf(user), 900 ether, "unspent stays with user");
         assertEq(token.balanceOf(relayer), relayerTokenBefore, "never pay msg.sender tokens");
         assertEq(token.balanceOf(address(rescue)), 0);
@@ -115,7 +115,7 @@ contract GasRescueSwapTest is Test {
         assertEq(weth.balanceOf(address(rescue)), 0);
         assertEq(address(rescue).balance, 0);
         assertEq(token.balanceOf(address(rescue)), 0);
-        assertEq(token.balanceOf(moveOut), 87 ether);
+        assertEq(token.balanceOf(moveOut), 89 ether);
     }
 
     function test_happyPath_arbSepolia() public {
@@ -127,7 +127,7 @@ contract GasRescueSwapTest is Test {
         rescue.rescueWithPermit(order, orderSig, v, r, s, swapData);
 
         assertEq(nativeTo.balance, 0.05 ether);
-        assertEq(token.balanceOf(moveOut), 87 ether);
+        assertEq(token.balanceOf(moveOut), 89 ether);
         assertEq(token.balanceOf(address(rescue)), 0);
         assertEq(weth.balanceOf(address(rescue)), 0);
         assertEq(address(rescue).balance, 0);
@@ -177,7 +177,7 @@ contract GasRescueSwapTest is Test {
         rescue.rescueWithPermit(order, orderSig, v, r, s, swapData);
 
         IGasRescueSwap.Order memory mutated = order;
-        mutated.feeAmount = 4 ether;
+        mutated.feeAmount = 0.5 ether;
         (bytes memory orderSig2, uint8 v2, bytes32 r2, bytes32 s2) =
             _signOrderAndPermit(mutated, address(token), USER_PK);
 
@@ -340,8 +340,8 @@ contract GasRescueSwapTest is Test {
         vm.prank(relayer);
         p2rescue.rescueWithPermit2(order, orderSig, 0, hex"00", swapData);
 
-        assertEq(token.balanceOf(feeTo), 3 ether);
-        assertEq(token.balanceOf(moveOut), 87 ether);
+        assertEq(token.balanceOf(feeTo), 1 ether);
+        assertEq(token.balanceOf(moveOut), 89 ether);
         assertEq(nativeTo.balance, 0.05 ether);
         assertEq(token.balanceOf(address(rescue)), 0);
         assertEq(weth.balanceOf(address(rescue)), 0);
@@ -822,7 +822,7 @@ contract GasRescueSwapTest is Test {
             user: user,
             tokenIn: tokenIn,
             amountIn: 100 ether,
-            feeAmount: 3 ether,
+            feeAmount: 1 ether,
             feeTo: feeTo,
             amountSwap: 10 ether,
             minAmountOut: 0.01 ether,

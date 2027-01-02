@@ -8,19 +8,25 @@ import {MainnetAllowlist} from "./MainnetAllowlist.sol";
 /// @title DeployGasRescueSwapMainnet
 /// @notice Mainnet-only deployment script for GasRescueSwap (Ethereum 1, Base 8453, Arbitrum One 42161).
 ///         Dry-run / simulate ONLY by default. Refuses testnet or unknown chain IDs (M-1).
-///         Requires OWNER_ADDRESS env (multisig behind timelock, never hard-coded, never deployer EOA) (M-3).
+///         Requires OWNER_ADDRESS env to be a deployed contract (multisig/timelock, code.length > 0),
+///         optional EXPECTED_OWNER_ADDRESS pin, and enforces owner != deployer and relayer != deployer
+///         on both dry-run and broadcast paths (M-3, N-1, F-2, F-8).
 ///         Never touches src/hub (hub stays testnet-only).
 contract DeployGasRescueSwapMainnet is Script {
     error MainnetBroadcastNotApproved();
     error OwnerRequired();
+    error OwnerMustBeContract();
+    error UnexpectedOwner(address actual, address expected);
     error RelayerRequired();
     error OwnerMustNotBeRelayer();
     error OwnerMustNotBeDeployer();
+    error RelayerMustNotBeDeployer();
 
     struct Plan {
         uint256 chainId;
         address owner;
         address relayer;
+        address deployer;
         address weth;
         address router;
         address permit2;
@@ -37,9 +43,24 @@ contract DeployGasRescueSwapMainnet is Script {
 
         address owner = vm.envAddress("OWNER_ADDRESS");
         address relayer = vm.envAddress("RELAYER_ADDRESS");
+        address expectedOwner = vm.envOr("EXPECTED_OWNER_ADDRESS", address(0));
+        // Real deployer: check explicit DEPLOYER_ADDRESS (or --sender / msg.sender / tx.origin) on dry-run AND broadcast.
+        address deployerEnv = vm.envOr("DEPLOYER_ADDRESS", address(0));
+        address deployer = deployerEnv != address(0) ? deployerEnv : msg.sender;
+
         if (owner == address(0)) revert OwnerRequired();
+        if (owner.code.length == 0) revert OwnerMustBeContract();
+        if (expectedOwner != address(0) && owner != expectedOwner) {
+            revert UnexpectedOwner(owner, expectedOwner);
+        }
         if (relayer == address(0)) revert RelayerRequired();
         if (owner == relayer) revert OwnerMustNotBeRelayer();
+        if (owner == msg.sender || owner == tx.origin || (deployerEnv != address(0) && owner == deployerEnv)) {
+            revert OwnerMustNotBeDeployer();
+        }
+        if (relayer == msg.sender || relayer == tx.origin || (deployerEnv != address(0) && relayer == deployerEnv)) {
+            revert RelayerMustNotBeDeployer();
+        }
 
         bool allowBroadcast = vm.envOr("ALLOW_MAINNET_BROADCAST", false);
         if (allowBroadcast) {
@@ -51,9 +72,8 @@ contract DeployGasRescueSwapMainnet is Script {
         allowedChains[0] = chainId;
 
         if (allowBroadcast) {
-            // Keystore / hardware wallet signer via forge --account / --ledger (never raw private key on disk).
+            // Keystore / hardware wallet signer via forge --account / --ledger --sender (never raw private key on disk).
             vm.startBroadcast();
-            if (msg.sender == owner) revert OwnerMustNotBeDeployer();
             rescue = new GasRescueSwap(owner, relayer, cfg.weth, cfg.permit2, allowedChains);
             vm.stopBroadcast();
         } else {
@@ -65,6 +85,7 @@ contract DeployGasRescueSwapMainnet is Script {
             chainId: chainId,
             owner: owner,
             relayer: relayer,
+            deployer: deployer,
             weth: cfg.weth,
             router: cfg.router,
             permit2: cfg.permit2,
@@ -77,7 +98,8 @@ contract DeployGasRescueSwapMainnet is Script {
         console2.log("mode             ", allowBroadcast ? "BROADCAST" : "DRY_RUN_SIMULATION_ONLY");
         console2.log("chainId          ", chainId);
         console2.log("GasRescueSwap    ", address(rescue));
-        console2.log("owner (multisig) ", owner);
+        console2.log("owner (contract) ", owner);
+        console2.log("deployer         ", deployer);
         console2.log("dustRecipient    ", rescue.dustRecipient());
         console2.log("relayer          ", relayer);
         console2.log("weth             ", cfg.weth);

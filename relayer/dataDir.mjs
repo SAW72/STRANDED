@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 
 export const DEFAULT_DATA_DIR = "./data";
@@ -11,7 +11,12 @@ export function isEphemeralDataDir(rawPath) {
   const trimmed = String(rawPath ?? "").trim();
   if (!trimmed) return true;
   if (!isAbsolute(trimmed)) return true;
-  return trimmed === "/tmp" || trimmed.startsWith("/tmp/");
+  return (
+    trimmed === "/tmp" ||
+    trimmed.startsWith("/tmp/") ||
+    trimmed === "/var/tmp" ||
+    trimmed.startsWith("/var/tmp/")
+  );
 }
 
 /**
@@ -45,7 +50,8 @@ export function resolveDataDir(env = {}, opts = {}) {
   }
 
   if (opts.ensureDir !== false) {
-    mkdirSync(resolved, { recursive: true });
+    mkdirSync(resolved, { recursive: true, mode: 0o700 });
+    chmodSync(resolved, 0o700);
   }
 
   return {

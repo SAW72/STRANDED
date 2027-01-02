@@ -94,7 +94,7 @@ const PORT = Number(process.env.PORT || 8788);
 const HOST = process.env.HOST || (process.env.RENDER ? "0.0.0.0" : "127.0.0.1");
 const FEE_TO = process.env.FEE_TO;
 const ROUTER = process.env.ROUTER_ADDRESS;
-const CHAIN_ID = Number(process.env.CHAIN_ID || (NETWORK_MODE === "mainnet" ? 8453 : 421614));
+const CHAIN_ID = Number(process.env.CHAIN_ID || (typeof NETWORK_MODE !== "undefined" && NETWORK_MODE === "mainnet" ? 8453 : 421614));
 const RPC_TIMEOUT_MS = parseRpcTimeoutMs(process.env.RPC_TIMEOUT_MS);
 const HEALTH_RPC_TIMEOUT_MS = parseHealthRpcTimeoutMs(process.env.HEALTH_RPC_TIMEOUT_MS, RPC_TIMEOUT_MS);
 // DEMO_TOKEN overrides TOKEN_ADDRESS after H1. Unset, TOKEN_ADDRESS (live GRTT) stays the demo token.
@@ -141,6 +141,7 @@ try {
 const account = privateKeyToAccount(relayerPrivateKey());
 
 const transport = createFailoverTransport(RPC_URLS, {
+  expectedChainId: CHAIN_ID,
   timeoutMs: RPC_TIMEOUT_MS,
   fetchOptions: {
     headers: { "User-Agent": "stranded-relayer/1.0" },
@@ -213,6 +214,7 @@ const alertMonitor = createAlertMonitor({
   stuckTxAgeMs: ALERT_CONFIG.stuckTxAgeMs,
   cooldownMs: ALERT_CONFIG.cooldownMs,
   webhookUrl: ALERT_CONFIG.webhookUrl,
+  webhookTimeoutMs: ALERT_CONFIG.webhookTimeoutMs,
 });
 
 async function liveStatus() {
@@ -237,6 +239,10 @@ const buildQuote = createBuildQuote({
   swap: SWAP,
   relayerAddress: account.address,
   chainId: CHAIN_ID,
+  routerMode: NETWORK_MODE === "mainnet" ? "uniswap-v3" : "demo",
+  wethAddress: process.env.WETH_ADDRESS || chainConfig.weth || "",
+  quoterAddress: process.env.QUOTER_V2_ADDRESS || chainConfig.quoterV2 || "",
+  poolFee: process.env.UNISWAP_POOL_FEE ? Number(process.env.UNISWAP_POOL_FEE) : undefined,
 });
 
 function asOrder(raw) {
@@ -401,7 +407,12 @@ async function submitRescue(body) {
   try {
     const order = asOrder(body.order);
     const swapData =
-      body.swapData || encodeSwapData(order.tokenIn, order.amountSwap, order.nativeTo);
+      body.swapData ||
+      (typeof NETWORK_MODE !== "undefined" && NETWORK_MODE === "mainnet"
+        ? (() => {
+            throw fail(400, "invalid_swap_data", "The swap data isn't valid. Please get a new quote and try again.");
+          })()
+        : encodeSwapData(order.tokenIn, order.amountSwap, order.nativeTo));
     if (keccak256(swapData) !== order.pathHash) {
       throw fail(400, "path_mismatch", PATH_MISMATCH_MESSAGE);
     }

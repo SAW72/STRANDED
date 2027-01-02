@@ -16,6 +16,8 @@ import {MainnetAllowlist} from "../script/mainnet/MainnetAllowlist.sol";
 import {DeployGasRescueSwapMainnet} from "../script/mainnet/DeployGasRescueSwapMainnet.s.sol";
 import {DeployGasRescueLensMainnet} from "../script/mainnet/DeployGasRescueLensMainnet.s.sol";
 
+contract MockMultisigTimelock {}
+
 contract MainnetAllowlistHarness {
     function requireMainnet(
         uint256 chainId
@@ -74,7 +76,7 @@ contract MainnetReadinessTest is Test {
         vm.chainId(BASE_MAINNET);
         harness = new MainnetAllowlistHarness();
 
-        timelockOwner = makeAddr("timelockOwner");
+        timelockOwner = address(new MockMultisigTimelock());
         relayer = vm.addr(RELAYER_PK);
         user = vm.addr(USER_PK);
         feeTo = makeAddr("feeTo");
@@ -464,5 +466,94 @@ contract MainnetReadinessTest is Test {
         rescue.sweepStuckToken(address(stuck), recovery);
         assertEq(stuck.balanceOf(recovery), 12_345);
         assertEq(stuck.balanceOf(address(rescue)), 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // N-1 / F-2 / F-8: Deploy script requires contract owner, expected pin, and deployer separation
+    // -------------------------------------------------------------------------
+
+    function test_N1_F2_F8_deployMainnetScript_ownerContractAndDeployerGuards() public {
+        DeployGasRescueSwapMainnet script = new DeployGasRescueSwapMainnet();
+        vm.chainId(BASE_MAINNET);
+        vm.setEnv("ALLOW_MAINNET_BROADCAST", "false");
+        vm.setEnv("RELAYER_ADDRESS", vm.toString(relayer));
+        vm.setEnv("EXPECTED_OWNER_ADDRESS", vm.toString(address(0)));
+        vm.setEnv("DEPLOYER_ADDRESS", vm.toString(address(0)));
+
+        // EOA OWNER_ADDRESS reverts OwnerMustBeContract even on dry-run
+        address eoaOwner = makeAddr("eoaOwner");
+        vm.setEnv("OWNER_ADDRESS", vm.toString(eoaOwner));
+        vm.expectRevert(DeployGasRescueSwapMainnet.OwnerMustBeContract.selector);
+        script.run();
+
+        // EXPECTED_OWNER_ADDRESS mismatch reverts UnexpectedOwner
+        address otherContract = address(new MockMultisigTimelock());
+        vm.setEnv("OWNER_ADDRESS", vm.toString(timelockOwner));
+        vm.setEnv("EXPECTED_OWNER_ADDRESS", vm.toString(otherContract));
+        vm.expectRevert(
+            abi.encodeWithSelector(DeployGasRescueSwapMainnet.UnexpectedOwner.selector, timelockOwner, otherContract)
+        );
+        script.run();
+
+        // Matching EXPECTED_OWNER_ADDRESS passes
+        vm.setEnv("EXPECTED_OWNER_ADDRESS", vm.toString(timelockOwner));
+        (GasRescueSwap deployed,) = script.run();
+        assertEq(deployed.owner(), timelockOwner);
+
+        // OWNER_ADDRESS == DEPLOYER_ADDRESS reverts OwnerMustNotBeDeployer on dry-run too
+        vm.setEnv("DEPLOYER_ADDRESS", vm.toString(timelockOwner));
+        vm.expectRevert(DeployGasRescueSwapMainnet.OwnerMustNotBeDeployer.selector);
+        script.run();
+
+        // F-8: RELAYER_ADDRESS == DEPLOYER_ADDRESS reverts RelayerMustNotBeDeployer on dry-run too
+        vm.setEnv("DEPLOYER_ADDRESS", vm.toString(relayer));
+        vm.expectRevert(DeployGasRescueSwapMainnet.RelayerMustNotBeDeployer.selector);
+        script.run();
+
+        // Clean env for any other tests
+        vm.setEnv("EXPECTED_OWNER_ADDRESS", vm.toString(address(0)));
+        vm.setEnv("DEPLOYER_ADDRESS", vm.toString(address(0)));
+    }
+
+    // -------------------------------------------------------------------------
+    // N-2 & N-3: setDustRecipient and sweepStuckToken reject address(this)
+    // -------------------------------------------------------------------------
+
+    function test_N2_N3_rejectSelfAsRecipient() public {
+        vm.expectRevert(GasRescueSwap.InvalidRecipient.selector);
+        vm.prank(timelockOwner);
+        rescue.setDustRecipient(address(rescue));
+
+        MockERC20 stuck = new MockERC20("Stuck2", "STK2");
+        stuck.mint(address(rescue), 100);
+        vm.expectRevert(GasRescueSwap.InvalidRecipient.selector);
+        vm.prank(timelockOwner);
+        rescue.sweepStuckToken(address(stuck), address(rescue));
+    }
+
+    // -------------------------------------------------------------------------
+    // SCA P-1: On-chain MAX_FEE_BPS = 100 (1%) cap guard
+    // -------------------------------------------------------------------------
+
+    function test_P1_maxFeeBps_enforces1PercentCap() public {
+        assertEq(rescue.MAX_FEE_BPS(), 100);
+        assertEq(rescue.BPS_DENOMINATOR(), 10_000);
+
+        // 1% + 1 wei reverts FeeTooHigh
+        (IGasRescueSwap.Order memory over, bytes memory swapData) = _defaultOrderAndPath(90);
+        over.feeAmount = 1 ether + 1; // amountIn = 100 ether -> max fee is 1 ether
+        (bytes memory sigOver, uint8 v1, bytes32 r1, bytes32 s1) = _signOrderAndPermit(over, address(token), USER_PK);
+        vm.expectRevert(GasRescueSwap.FeeTooHigh.selector);
+        vm.prank(relayer);
+        rescue.rescueWithPermit(over, sigOver, v1, r1, s1, swapData);
+        assertFalse(rescue.usedNonces(user, 90));
+
+        // Exact 1% succeeds
+        (IGasRescueSwap.Order memory exact, bytes memory swapData2) = _defaultOrderAndPath(91);
+        exact.feeAmount = 1 ether;
+        (bytes memory sigExact, uint8 v2, bytes32 r2, bytes32 s2) = _signOrderAndPermit(exact, address(token), USER_PK);
+        vm.prank(relayer);
+        rescue.rescueWithPermit(exact, sigExact, v2, r2, s2, swapData2);
+        assertEq(token.balanceOf(feeTo), 1 ether);
     }
 }

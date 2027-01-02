@@ -5,6 +5,25 @@ export const DEFAULT_MIN_BALANCE_ETH_TESTNET = "0.01";
 export const DEFAULT_STUCK_TX_AGE_MS = 120_000;
 export const DEFAULT_ALERT_COOLDOWN_MS = 300_000;
 export const DEFAULT_ALERT_POLL_INTERVAL_MS = 60_000;
+export const DEFAULT_WEBHOOK_TIMEOUT_MS = 5_000;
+
+export function assertValidWebhookUrl(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return "";
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    throw new Error("ALERT_WEBHOOK_URL must be a valid https URL.");
+  }
+  if (u.protocol !== "https:") {
+    throw new Error("ALERT_WEBHOOK_URL must use https.");
+  }
+  if (u.username || u.password) {
+    throw new Error("ALERT_WEBHOOK_URL must not embed credentials.");
+  }
+  return s;
+}
 
 /**
  * Parse alert thresholds from environment variables (no secrets, no paid services).
@@ -37,7 +56,8 @@ export function parseAlertConfig(env = {}, opts = {}) {
     stuckTxAgeMs: parsePosInt(env.STUCK_TX_AGE_MS, DEFAULT_STUCK_TX_AGE_MS),
     cooldownMs: parsePosInt(env.ALERT_COOLDOWN_MS, DEFAULT_ALERT_COOLDOWN_MS),
     pollIntervalMs: parsePosInt(env.ALERT_POLL_INTERVAL_MS, DEFAULT_ALERT_POLL_INTERVAL_MS),
-    webhookUrl: String(env.ALERT_WEBHOOK_URL ?? "").trim() || "",
+    webhookUrl: assertValidWebhookUrl(env.ALERT_WEBHOOK_URL),
+    webhookTimeoutMs: parsePosInt(env.ALERT_WEBHOOK_TIMEOUT_MS, DEFAULT_WEBHOOK_TIMEOUT_MS),
   };
 }
 
@@ -67,11 +87,13 @@ export function createAlertMonitor(deps) {
     stuckTxAgeMs = DEFAULT_STUCK_TX_AGE_MS,
     cooldownMs = DEFAULT_ALERT_COOLDOWN_MS,
     webhookUrl = "",
+    webhookTimeoutMs = DEFAULT_WEBHOOK_TIMEOUT_MS,
     log = (...args) => console.error(...args),
     now = Date.now,
     fetchImpl = globalThis.fetch,
   } = deps;
 
+  const validatedWebhookUrl = assertValidWebhookUrl(webhookUrl);
   /** @type {Map<string, number>} */
   const lastEmittedAt = new Map();
   /** @type {Map<string, { txHash: string, nonce?: string, submittedAt: number }>} */
@@ -100,15 +122,20 @@ export function createAlertMonitor(deps) {
       ...payload,
     };
     log(JSON.stringify(event));
-    if (webhookUrl && typeof fetchImpl === "function") {
+    if (validatedWebhookUrl && typeof fetchImpl === "function") {
+      const controller = new AbortController();
+      const timerId = setTimeout(() => controller.abort(), webhookTimeoutMs);
       try {
-        await fetchImpl(webhookUrl, {
+        await fetchImpl(validatedWebhookUrl, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(event),
+          signal: controller.signal,
         });
       } catch {
-        // Never crash the relayer if an alert webhook is unreachable.
+        // Never crash the relayer if an alert webhook is unreachable or times out.
+      } finally {
+        clearTimeout(timerId);
       }
     }
     return true;

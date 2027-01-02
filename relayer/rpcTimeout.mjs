@@ -1,4 +1,4 @@
-import { fallback as viemFallback, http as viemHttp } from "viem";
+import { custom as viemCustom, fallback as viemFallback, http as viemHttp } from "viem";
 
 export const DEFAULT_RPC_TIMEOUT_MS = 3500;
 export const DEFAULT_HEALTH_RPC_TIMEOUT_MS = 2500;
@@ -124,11 +124,27 @@ export function createLiveStatus(deps) {
         healthTimeoutMs,
         "health",
       );
+      const liveId = Number(liveChainId);
+      if (liveId !== Number(chainId)) {
+        return {
+          ok: true,
+          live: false,
+          stubRpc: false,
+          chainId: Number(chainId),
+          liveChainId: liveId,
+          swap,
+          swapCode: false,
+          relayer: relayerAddress,
+          rpc: "degraded",
+          rpcError: "chain_id_mismatch",
+          pointsHook: Boolean(pointsHook()),
+        };
+      }
       return {
         ok: true,
         live: true,
         stubRpc: false,
-        chainId: Number(liveChainId),
+        chainId: liveId,
         blockNumber: blockNumber.toString(),
         swap,
         swapCode: Boolean(bytecode && bytecode !== "0x"),
@@ -219,15 +235,88 @@ export function parseRpcUrls(env = {}, opts = {}) {
  * @param {string | readonly string[]} rpcUrls
  * @param {{ timeoutMs?: number, fetchOptions?: RequestInit }} [opts]
  */
+export class ChainIdMismatchError extends Error {
+  /**
+   * @param {string} redactedUrl
+   * @param {number} expectedChainId
+   * @param {number} actualChainId
+   */
+  constructor(redactedUrl, expectedChainId, actualChainId) {
+    super(`rpc_chain_id_mismatch: ${redactedUrl} reported chain ${actualChainId}, expected ${expectedChainId}`);
+    this.name = "ChainIdMismatchError";
+    this.code = "CHAIN_ID_MISMATCH";
+    this.expectedChainId = expectedChainId;
+    this.actualChainId = actualChainId;
+  }
+}
+
+/**
+ * Wrap a bounded HTTP transport so it pins eth_chainId to expectedChainId before
+ * serving any RPC request (F-5). A wrong-chain endpoint throws ChainIdMismatchError,
+ * allowing viem fallback() to fail over to a matching endpoint instead of trusting it.
+ * @param {string} rpcUrl
+ * @param {{ expectedChainId: number, timeoutMs?: number, fetchOptions?: RequestInit }} opts
+ */
+export function createChainPinnedTransport(rpcUrl, opts) {
+  const expected = Number(opts.expectedChainId);
+  const baseFactory = createBoundedTransport(rpcUrl, opts);
+  const redacted = redactRpcUrl(rpcUrl);
+  let verifiedPromise = null;
+
+  return (config) => {
+    const inner = baseFactory(config);
+    return viemCustom({
+      async request({ method, params }) {
+        if (method !== "eth_chainId") {
+          if (!verifiedPromise) {
+            verifiedPromise = (async () => {
+              const hexId = await inner.request({ method: "eth_chainId", params: [] });
+              const actual = Number(BigInt(hexId));
+              if (actual !== expected) {
+                throw new ChainIdMismatchError(redacted, expected, actual);
+              }
+              return actual;
+            })().catch((err) => {
+              verifiedPromise = null;
+              throw err;
+            });
+          }
+          await verifiedPromise;
+        }
+        const res = await inner.request({ method, params });
+        if (method === "eth_chainId") {
+          const actual = Number(BigInt(res));
+          if (actual !== expected) {
+            throw new ChainIdMismatchError(redacted, expected, actual);
+          }
+        }
+        return res;
+      },
+    })(config);
+  };
+}
+
+/**
+ * Build a failover viem transport across multiple bounded RPC endpoints.
+ * When expectedChainId is provided (F-5), every endpoint is pinned to that chain ID
+ * and any wrong-chain response is refused and failed over.
+ * @param {string | readonly string[]} rpcUrls
+ * @param {{ expectedChainId?: number, timeoutMs?: number, fetchOptions?: RequestInit }} [opts]
+ */
 export function createFailoverTransport(rpcUrls, opts = {}) {
   const urls = Array.isArray(rpcUrls) ? rpcUrls : [rpcUrls];
   if (urls.length === 0) {
     throw new Error("createFailoverTransport requires at least one RPC URL");
   }
+  const makeOne = (url) =>
+    opts.expectedChainId !== undefined && opts.expectedChainId !== null
+      ? createChainPinnedTransport(url, { ...opts, expectedChainId: Number(opts.expectedChainId) })
+      : createBoundedTransport(url, opts);
+
   if (urls.length === 1) {
-    return createBoundedTransport(urls[0], opts);
+    return makeOne(urls[0]);
   }
-  const transports = urls.map((url) => createBoundedTransport(url, opts));
+  const transports = urls.map(makeOne);
   return viemFallback(transports, {
     rank: false,
     retryCount: 0,

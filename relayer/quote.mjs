@@ -40,6 +40,59 @@ const mockRouterAbi = [
   },
 ];
 
+export const SWAP_ROUTER_02_ABI = [
+  {
+    type: "function",
+    name: "exactInputSingle",
+    stateMutability: "payable",
+    inputs: [
+      {
+        name: "params",
+        type: "tuple",
+        components: [
+          { name: "tokenIn", type: "address" },
+          { name: "tokenOut", type: "address" },
+          { name: "fee", type: "uint24" },
+          { name: "recipient", type: "address" },
+          { name: "amountIn", type: "uint256" },
+          { name: "amountOutMinimum", type: "uint256" },
+          { name: "sqrtPriceLimitX96", type: "uint160" },
+        ],
+      },
+    ],
+    outputs: [{ name: "amountOut", type: "uint256" }],
+  },
+];
+
+export const QUOTER_V2_ABI = [
+  {
+    type: "function",
+    name: "quoteExactInputSingle",
+    stateMutability: "nonpayable",
+    inputs: [
+      {
+        name: "params",
+        type: "tuple",
+        components: [
+          { name: "tokenIn", type: "address" },
+          { name: "tokenOut", type: "address" },
+          { name: "amountIn", type: "uint256" },
+          { name: "fee", type: "uint24" },
+          { name: "sqrtPriceLimitX96", type: "uint160" },
+        ],
+      },
+    ],
+    outputs: [
+      { name: "amountOut", type: "uint256" },
+      { name: "sqrtPriceX96After", type: "uint160" },
+      { name: "initializedTicksCrossed", type: "uint32" },
+      { name: "gasEstimate", type: "uint256" },
+    ],
+  },
+];
+
+export const DEFAULT_UNISWAP_FEE_TIERS = Object.freeze([500, 3000, 100, 10000]);
+
 const erc20Abi = [
   { type: "function", name: "symbol", stateMutability: "view", inputs: [], outputs: [{ type: "string" }] },
   { type: "function", name: "decimals", stateMutability: "view", inputs: [], outputs: [{ type: "uint8" }] },
@@ -61,6 +114,36 @@ export function encodeSwapData(tokenIn, amountSwap, nativeTo) {
   });
 }
 
+/**
+ * Encode Uniswap V3 SwapRouter02 exactInputSingle calldata.
+ * recipient MUST be the GasRescueSwap contract so weth.withdraw and minAmountOut settle (SCA P-2).
+ */
+export function encodeSwapRouter02ExactInputSingle({
+  tokenIn,
+  tokenOut,
+  fee,
+  recipient,
+  amountIn,
+  amountOutMinimum,
+  sqrtPriceLimitX96 = 0n,
+}) {
+  return encodeFunctionData({
+    abi: SWAP_ROUTER_02_ABI,
+    functionName: "exactInputSingle",
+    args: [
+      {
+        tokenIn,
+        tokenOut,
+        fee: Number(fee),
+        recipient,
+        amountIn: BigInt(amountIn),
+        amountOutMinimum: BigInt(amountOutMinimum),
+        sqrtPriceLimitX96: BigInt(sqrtPriceLimitX96),
+      },
+    ],
+  });
+}
+
 export function contractCodePresent(code) {
   return Boolean(code && code !== "0x" && code !== "0x0");
 }
@@ -72,6 +155,7 @@ function upstream(log, err) {
 
 /**
  * Quote builder. RPC is injected so tests never touch a live chain or a key.
+ * Supports both demo router (testnet) and Uniswap V3 SwapRouter02 + QuoterV2 (mainnet).
  * @param {object} deps
  */
 export function createBuildQuote(deps) {
@@ -84,9 +168,13 @@ export function createBuildQuote(deps) {
   const swap = deps.swap;
   const relayerAddress = deps.relayerAddress;
   const defaultChainId = Number(deps.chainId ?? 421614);
+  const wethAddress = deps.wethAddress || "";
+  const quoterAddress = deps.quoterAddress || "";
+  const configuredPoolFee = deps.poolFee !== undefined && deps.poolFee !== null ? Number(deps.poolFee) : null;
+  const routerMode = deps.routerMode || (quoterAddress && wethAddress ? "uniswap-v3" : "demo");
   const log = deps.log || ((...args) => console.error(...args));
 
-  async function readNativeOut(amountSwap) {
+  async function readDemoNativeOut(amountSwap) {
     try {
       const quoted = await publicClient.readContract({
         address: /** @type {`0x${string}`} */ (router),
@@ -110,6 +198,49 @@ export function createBuildQuote(deps) {
     } catch (err) {
       throw upstream(log, err);
     }
+  }
+
+  async function readUniswapV3Out(tokenIn, amountSwap) {
+    if (!quoterAddress || !wethAddress) {
+      throw fail(502, "quote_unavailable", QUOTE_UNAVAILABLE_MESSAGE);
+    }
+    const tiers = configuredPoolFee ? [configuredPoolFee] : DEFAULT_UNISWAP_FEE_TIERS;
+    let bestOut = 0n;
+    let bestFee = tiers[0];
+    let anySucceeded = false;
+
+    for (const fee of tiers) {
+      try {
+        const sim = await publicClient.simulateContract({
+          address: /** @type {`0x${string}`} */ (quoterAddress),
+          abi: QUOTER_V2_ABI,
+          functionName: "quoteExactInputSingle",
+          args: [
+            {
+              tokenIn: /** @type {`0x${string}`} */ (tokenIn),
+              tokenOut: /** @type {`0x${string}`} */ (wethAddress),
+              amountIn: amountSwap,
+              fee,
+              sqrtPriceLimitX96: 0n,
+            },
+          ],
+        });
+        const result = sim && sim.result;
+        const out = Array.isArray(result) ? BigInt(result[0]) : BigInt(result ?? 0n);
+        anySucceeded = true;
+        if (out > bestOut) {
+          bestOut = out;
+          bestFee = fee;
+        }
+      } catch {
+        // Pool for this fee tier may not exist or lack liquidity; try next tier.
+      }
+    }
+
+    if (!anySucceeded) {
+      throw fail(502, "quote_unavailable", QUOTE_UNAVAILABLE_MESSAGE);
+    }
+    return { payAmount: bestOut, quoteSource: "uniswap-v3-quoter-v2", poolFee: bestFee };
   }
 
   return async function buildQuote(body) {
@@ -179,31 +310,55 @@ export function createBuildQuote(deps) {
 
     const to = body.to || user;
     const nativeTo = body.nativeTo || user;
-    const swapData = encodeSwapData(tokenIn, amountSwap, nativeTo);
-    const pathHash = keccak256(swapData);
-    const { payAmount, quoteSource } = await readNativeOut(amountSwap);
-    if (payAmount <= 0n) {
-      throw fail(400, "amount_too_small", AMOUNT_TOO_SMALL_MESSAGE);
-    }
 
-    let routerEth;
-    try {
-      routerEth = await publicClient.getBalance({
-        address: /** @type {`0x${string}`} */ (router),
+    let payAmount;
+    let quoteSource;
+    let poolFee;
+    let minAmountOut;
+    let swapData;
+
+    if (routerMode === "uniswap-v3") {
+      ({ payAmount, quoteSource, poolFee } = await readUniswapV3Out(tokenIn, amountSwap));
+      if (payAmount <= 0n) {
+        throw fail(400, "amount_too_small", AMOUNT_TOO_SMALL_MESSAGE);
+      }
+      minAmountOut = slipMinAmountOut(payAmount);
+      // Recipient MUST be GasRescueSwap so it receives WETH, calls weth.withdraw, and checks minAmountOut (SCA P-2).
+      swapData = encodeSwapRouter02ExactInputSingle({
+        tokenIn,
+        tokenOut: wethAddress,
+        fee: poolFee,
+        recipient: swap,
+        amountIn: amountSwap,
+        amountOutMinimum: minAmountOut,
+        sqrtPriceLimitX96: 0n,
       });
-    } catch (err) {
-      throw upstream(log, err);
-    }
-    if (routerEth < payAmount) {
-      throw fail(502, "quote_unavailable", QUOTE_UNAVAILABLE_MESSAGE);
+    } else {
+      swapData = encodeSwapData(tokenIn, amountSwap, nativeTo);
+      ({ payAmount, quoteSource } = await readDemoNativeOut(amountSwap));
+      if (payAmount <= 0n) {
+        throw fail(400, "amount_too_small", AMOUNT_TOO_SMALL_MESSAGE);
+      }
+      let routerEth;
+      try {
+        routerEth = await publicClient.getBalance({
+          address: /** @type {`0x${string}`} */ (router),
+        });
+      } catch (err) {
+        throw upstream(log, err);
+      }
+      if (routerEth < payAmount) {
+        throw fail(502, "quote_unavailable", QUOTE_UNAVAILABLE_MESSAGE);
+      }
+      minAmountOut = slipMinAmountOut(payAmount);
     }
 
-    const minAmountOut = slipMinAmountOut(payAmount);
+    const pathHash = keccak256(swapData);
     const slippageBps = 100;
     const deadline = BigInt(Math.floor(Date.now() / 1000) + 30 * 60);
     const nonce = await nonceStore.reserve(user, { ttlMs: 30 * 60 * 1000 });
     const quote = {
-      quoteId: keccak256(swapData).slice(0, 18),
+      quoteId: pathHash.slice(0, 18),
       chainId: parsed.chainId,
       tokenIn,
       tokenSymbol: String(tokenSymbol),
@@ -219,6 +374,7 @@ export function createBuildQuote(deps) {
       minAmountOut: minAmountOut.toString(),
       slippageBps,
       quoteSource,
+      ...(poolFee !== undefined ? { poolFee } : {}),
       amountRemainder: amountRemainder.toString(),
       router,
       pathHash,

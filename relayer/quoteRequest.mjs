@@ -49,7 +49,7 @@ export function parseWholeAmount(value, field, opts = {}) {
 }
 
 /**
- * Cheap quote checks (no RPC). Chain is Arb Sepolia only.
+ * Cheap quote checks (no RPC). Chain matches the configured defaultChainId.
  * @param {object} body
  * @param {{ defaultChainId?: number }} [opts]
  */
@@ -81,15 +81,16 @@ export function parseQuoteBody(body, opts = {}) {
     amountSwap = parseWholeAmount(body.amountSwap, "amountSwap", { allowZero: true });
   }
 
+  if (!Number.isInteger(defaultChainId) || defaultChainId <= 0) {
+    throw fail(400, "wrong_chain", wrongChainMessage(defaultChainId));
+  }
   let chainId = defaultChainId;
   if (body.chainId !== undefined && body.chainId !== null && body.chainId !== "") {
     const n = Number(body.chainId);
-    if (!Number.isInteger(n) || n !== 421614) {
+    if (!Number.isInteger(n) || n !== defaultChainId) {
       throw fail(400, "wrong_chain", wrongChainMessage(defaultChainId));
     }
     chainId = n;
-  } else if (defaultChainId !== 421614) {
-    throw fail(400, "wrong_chain", wrongChainMessage(defaultChainId));
   }
 
   return {

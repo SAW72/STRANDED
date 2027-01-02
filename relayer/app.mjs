@@ -226,7 +226,7 @@ export function createRelayerApp(deps) {
           if (parsed.chainId !== defaultChainId) {
             throw fail(400, "wrong_chain", wrongChainMessage(defaultChainId));
           }
-          if (refuseIfPaused(res, req, defaultChainId)) return;
+          if (refuseIfPaused(res, req, parsed.chainId)) return;
           if (limiter) {
             const decision = await limiter.check(parsed.user, requestIp(req, trustedProxyHops));
             const limited = errorFromLimit(decision);

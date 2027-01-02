@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAlertMonitor, parseAlertConfig } from "../alerts.mjs";
+import { assertValidWebhookUrl, createAlertMonitor, parseAlertConfig } from "../alerts.mjs";
 import { isEphemeralDataDir, resolveDataDir } from "../dataDir.mjs";
 
 test("parseAlertConfig reads thresholds for mainnet and testnet", () => {
@@ -125,5 +125,53 @@ test("resolveDataDir flags ephemeral paths and enforces REQUIRE_PERSISTENT_DATA_
     assert.equal(warnings.length, 1);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("assertValidWebhookUrl enforces https-only and rejects credentials (F-6)", () => {
+  assert.equal(assertValidWebhookUrl(""), "");
+  assert.equal(assertValidWebhookUrl("https://hooks.example.com/alert"), "https://hooks.example.com/alert");
+  assert.throws(() => assertValidWebhookUrl("http://hooks.example.com/alert"), /https/i);
+  assert.throws(() => assertValidWebhookUrl("https://user:pass@hooks.example.com/alert"), /credentials/i);
+  assert.throws(() => parseAlertConfig({ ALERT_WEBHOOK_URL: "http://insecure.example/hook" }), /https/i);
+});
+
+test("alert webhook fetch aborts cleanly after webhookTimeoutMs (Verifier 4)", async () => {
+  let aborted = false;
+  const monitor = createAlertMonitor({
+    publicClient: {
+      getBalance: async () => 1n,
+      getTransactionReceipt: async () => null,
+    },
+    relayerAddress: "0x00000000000000000000000000000000000000aa",
+    chainId: 8453,
+    minBalanceWei: 100n,
+    webhookUrl: "https://hooks.example.com/slow",
+    webhookTimeoutMs: 50,
+    log: () => {},
+    fetchImpl: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => {
+          aborted = true;
+          reject(new Error("aborted"));
+        });
+      }),
+  });
+  const started = Date.now();
+  await monitor.checkBalance();
+  assert.equal(aborted, true);
+  assert.equal(Date.now() - started < 1000, true);
+});
+
+test("resolveDataDir creates directory with mode 0700 and flags /var/tmp as ephemeral (F-7)", () => {
+  assert.equal(isEphemeralDataDir("/var/tmp/relayer"), true);
+  const baseTmp = mkdtempSync(join(tmpdir(), "stranded-mode-"));
+  const nested = join(baseTmp, "private-data");
+  try {
+    resolveDataDir({ DATA_DIR: nested }, { log: () => {} });
+    const mode = statSync(nested).mode & 0o777;
+    assert.equal(mode, 0o700);
+  } finally {
+    rmSync(baseTmp, { recursive: true, force: true });
   }
 });

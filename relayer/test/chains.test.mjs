@@ -1,3 +1,4 @@
+import { parseQuoteBody } from "../quoteRequest.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createRelayerApp } from "../app.mjs";
@@ -111,5 +112,47 @@ test("app.mjs wrong_chain response reflects active chain config (not hardcoded A
     } finally {
       await new Promise((r) => server.close(r));
     }
+  }
+});
+
+test("parseQuoteBody accepts configured mainnet and Base Sepolia chainId (Item 1)", () => {
+  const user = "0x0000000000000000000000000000000000000001";
+  for (const cid of [1, 8453, 42161, 84532, 421614]) {
+    const explicit = parseQuoteBody({ user, amountIn: "1000000", chainId: cid }, { defaultChainId: cid });
+    assert.equal(explicit.chainId, cid);
+    const omitted = parseQuoteBody({ user, amountIn: "1000000" }, { defaultChainId: cid });
+    assert.equal(omitted.chainId, cid);
+    const wrong = cid === 8453 ? 1 : 8453;
+    assert.throws(
+      () => parseQuoteBody({ user, amountIn: "1000000", chainId: wrong }, { defaultChainId: cid }),
+      (err) => err && err.error === "wrong_chain",
+    );
+  }
+});
+
+test("app.mjs returns 503 relayer_paused before parseQuoteBody when chain is paused (Item 1)", async () => {
+  const ks = createKillSwitch({ supportedChains: [8453] });
+  ks.pause(8453);
+  const server = createRelayerApp({
+    killSwitch: ks,
+    allowedOrigins: ["http://localhost:5173"],
+    liveStatus: async () => ({ ok: true, chainId: 8453 }),
+    buildQuote: async () => ({ ok: true }),
+    submitRescue: async () => ({ ok: true }),
+    chainId: 8453,
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const { port } = server.address();
+    const res = await fetch(`http://127.0.0.1:${port}/v1/quotes`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ user: "0x0000000000000000000000000000000000000001", amountIn: "1000000", chainId: 8453 }),
+    });
+    assert.equal(res.status, 503);
+    const body = await res.json();
+    assert.equal(body.error, "relayer_paused");
+  } finally {
+    await new Promise((r) => server.close(r));
   }
 });
