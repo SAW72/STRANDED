@@ -1,0 +1,140 @@
+{
+  "schemaVersion": 1,
+  "networkMode": "mainnet",
+  "hubIncluded": false,
+  "hubNote": "src/hub (Thyreos Ticket Hub) stays testnet-only and is intentionally excluded from mainnet config.",
+  "feePolicy": {
+    "feeBps": 100,
+    "note": "1% protocol fee retained; fee math in GasRescueSwap.sol is unchanged."
+  },
+  "permit2Policy": {
+    "canonicalAddress": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+    "wiredInConstructor": true,
+    "enabledAtLaunch": false,
+    "source": "https://docs.uniswap.org/contracts/v3/reference/deployments/ethereum-deployments",
+    "rationale": "Wire canonical Uniswap Permit2 in constructor (immutable) while keeping permit2Enabled=false at initial launch. Truly 0-ETH stranded users without a prior Permit2 approval cannot use Permit2; EIP-2612 covers zero-prior-approval rescues with minimal launch surface, and multisig/timelock can later enable setPermit2Enabled(true) without redeploying."
+  },
+  "rebasingTokenPolicy": "Prohibited (M-9). GasRescueSwap requires exact wei balance deltas and zero dust; rebasing tokens (e.g. Lido stETH) and fee-on-transfer tokens must never be allowlisted.",
+  "chains": {
+    "1": {
+      "chainId": 1,
+      "name": "Ethereum Mainnet",
+      "nativeSymbol": "ETH",
+      "weth": {
+        "address": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+        "source": "https://docs.uniswap.org/contracts/v3/reference/deployments/ethereum-deployments"
+      },
+      "router": {
+        "name": "Uniswap V3 SwapRouter02",
+        "address": "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
+        "source": "https://docs.uniswap.org/contracts/v3/reference/deployments/ethereum-deployments"
+      },
+      "permit2": {
+        "address": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+        "enabled": false,
+        "source": "https://docs.uniswap.org/contracts/v3/reference/deployments/ethereum-deployments"
+      },
+      "eip2612Tokens": [
+        {
+          "symbol": "USDC",
+          "address": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+          "decimals": 6,
+          "eip2612": true,
+          "source": "https://developers.circle.com/stablecoins/usdc-contract-addresses"
+        },
+        {
+          "symbol": "EURC",
+          "address": "0x1aBaEA1f7C830bD89Acc67eC4af516284b1bC33c",
+          "decimals": 6,
+          "eip2612": true,
+          "source": "https://developers.circle.com/stablecoins/eurc-contract-addresses"
+        },
+        {
+          "symbol": "cbBTC",
+          "address": "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf",
+          "decimals": 8,
+          "eip2612": true,
+          "source": "https://www.coinbase.com/en-gb/blog/coinbase-wrapped-btc-cbbtc-is-now-live"
+        }
+      ],
+      "excludedTokensNote": "DAI (legacy non-EIP-2612 permit), USDT (no permit), WBTC (no permit), and WETH (no permit) are intentionally excluded from eip2612Tokens (M-5)."
+    },
+    "8453": {
+      "chainId": 8453,
+      "name": "Base",
+      "nativeSymbol": "ETH",
+      "weth": {
+        "address": "0x4200000000000000000000000000000000000006",
+        "source": "https://docs.base.org/base-chain/network-information/base-contracts"
+      },
+      "router": {
+        "name": "Uniswap V3 SwapRouter02",
+        "address": "0x2626664c2603336E57B271c5C0b26F421741e481",
+        "source": "https://docs.uniswap.org/contracts/v3/reference/deployments/base-deployments"
+      },
+      "permit2": {
+        "address": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+        "enabled": false,
+        "source": "https://docs.uniswap.org/contracts/v3/reference/deployments/base-deployments"
+      },
+      "eip2612Tokens": [
+        {
+          "symbol": "USDC",
+          "address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "decimals": 6,
+          "eip2612": true,
+          "source": "https://developers.circle.com/stablecoins/usdc-contract-addresses"
+        },
+        {
+          "symbol": "EURC",
+          "address": "0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42",
+          "decimals": 6,
+          "eip2612": true,
+          "source": "https://developers.circle.com/stablecoins/eurc-contract-addresses"
+        },
+        {
+          "symbol": "cbBTC",
+          "address": "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf",
+          "decimals": 8,
+          "eip2612": true,
+          "source": "https://www.coinbase.com/en-gb/blog/coinbase-wrapped-btc-cbbtc-is-now-live"
+        }
+      ]
+    },
+    "42161": {
+      "chainId": 42161,
+      "name": "Arbitrum One",
+      "nativeSymbol": "ETH",
+      "weth": {
+        "address": "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+        "source": "https://docs.uniswap.org/contracts/v3/reference/deployments/arbitrum-deployments"
+      },
+      "router": {
+        "name": "Uniswap V3 SwapRouter02",
+        "address": "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
+        "source": "https://docs.uniswap.org/contracts/v3/reference/deployments/arbitrum-deployments"
+      },
+      "permit2": {
+        "address": "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+        "enabled": false,
+        "source": "https://docs.uniswap.org/contracts/v3/reference/deployments/arbitrum-deployments"
+      },
+      "eip2612Tokens": [
+        {
+          "symbol": "USDC",
+          "address": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+          "decimals": 6,
+          "eip2612": true,
+          "source": "https://developers.circle.com/stablecoins/usdc-contract-addresses"
+        },
+        {
+          "symbol": "ARB",
+          "address": "0x912CE59144191C1204E64559FE8253a0e49E6548",
+          "decimals": 18,
+          "eip2612": true,
+          "source": "https://arbiscan.io/token/0x912CE59144191C1204E64559FE8253a0e49E6548"
+        }
+      ]
+    }
+  }
+}

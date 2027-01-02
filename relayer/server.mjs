@@ -1,6 +1,8 @@
 import { createPublicClient, createWalletClient, encodeFunctionData, keccak256, parseTransaction } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { arbitrumSepolia } from "viem/chains";
+import { createAlertMonitor, parseAlertConfig } from "./alerts.mjs";
+import { getSupportedChainIds, parseNetworkMode, resolveChainConfig } from "./chains.mjs";
+import { resolveDataDir } from "./dataDir.mjs";
 import { createRelayerApp } from "./app.mjs";
 import { parseTrustedProxyHops } from "./clientIp.mjs";
 import {
@@ -21,7 +23,6 @@ import {
 } from "./idempotencyStore.mjs";
 import {
   createKillSwitch,
-  isSupportedTestnetChain,
   parseChainKillSwitches,
   parseEnvFlag,
 } from "./killSwitch.mjs";
@@ -49,10 +50,12 @@ import {
   withBroadcastRetry,
 } from "./retry.mjs";
 import {
-  createBoundedTransport,
+  createFailoverTransport,
   createLiveStatus,
   parseHealthRpcTimeoutMs,
   parseRpcTimeoutMs,
+  parseRpcUrls,
+  redactRpcUrl,
   withRpcTimeout,
 } from "./rpcTimeout.mjs";
 
@@ -86,17 +89,18 @@ function relayerPrivateKey() {
 }
 
 const SWAP = process.env.GAS_RESCUE_SWAP_ADDRESS;
-const RPC_URL = process.env.RPC_URL || "https://sepolia-rollup.arbitrum.io/rpc";
+const NETWORK_MODE = parseNetworkMode(process.env.NETWORK_MODE);
 const PORT = Number(process.env.PORT || 8788);
 const HOST = process.env.HOST || (process.env.RENDER ? "0.0.0.0" : "127.0.0.1");
 const FEE_TO = process.env.FEE_TO;
 const ROUTER = process.env.ROUTER_ADDRESS;
-const CHAIN_ID = Number(process.env.CHAIN_ID || 421614);
+const CHAIN_ID = Number(process.env.CHAIN_ID || (typeof NETWORK_MODE !== "undefined" && NETWORK_MODE === "mainnet" ? 8453 : 421614));
 const RPC_TIMEOUT_MS = parseRpcTimeoutMs(process.env.RPC_TIMEOUT_MS);
 const HEALTH_RPC_TIMEOUT_MS = parseHealthRpcTimeoutMs(process.env.HEALTH_RPC_TIMEOUT_MS, RPC_TIMEOUT_MS);
 // DEMO_TOKEN overrides TOKEN_ADDRESS after H1. Unset, TOKEN_ADDRESS (live GRTT) stays the demo token.
 const TOKEN = process.env.DEMO_TOKEN || process.env.TOKEN_ADDRESS;
-const DATA_DIR = process.env.DATA_DIR || "./data";
+const DATA_DIR_INFO = resolveDataDir(process.env);
+const DATA_DIR = DATA_DIR_INFO.path;
 const ADMIN_SECRET = String(process.env.ADMIN_SECRET || "").trim();
 const BROADCAST_MAX_ATTEMPTS = Number(process.env.BROADCAST_MAX_ATTEMPTS || DEFAULT_MAX_ATTEMPTS);
 const BROADCAST_RETRY_BASE_MS = Number(process.env.BROADCAST_RETRY_BASE_MS || DEFAULT_BASE_DELAY_MS);
@@ -117,23 +121,36 @@ if (!SWAP || !FEE_TO || !ROUTER) {
   process.exit(1);
 }
 
-if (!isSupportedTestnetChain(CHAIN_ID)) {
-  console.error(`Unsupported CHAIN_ID ${CHAIN_ID}. Testnet only (421614 or 84532); mainnet is refused.`);
+let chainConfig;
+try {
+  chainConfig = resolveChainConfig(CHAIN_ID, { networkMode: NETWORK_MODE });
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+}
+const SUPPORTED_CHAINS = getSupportedChainIds(NETWORK_MODE);
+
+let RPC_URLS;
+try {
+  RPC_URLS = parseRpcUrls(process.env, { defaultUrl: chainConfig.defaultRpcUrl });
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err));
   process.exit(1);
 }
 
 const account = privateKeyToAccount(relayerPrivateKey());
 
-const transport = createBoundedTransport(RPC_URL, {
+const transport = createFailoverTransport(RPC_URLS, {
+  expectedChainId: CHAIN_ID,
   timeoutMs: RPC_TIMEOUT_MS,
   fetchOptions: {
     headers: { "User-Agent": "stranded-relayer/1.0" },
   },
 });
-const publicClient = createPublicClient({ chain: arbitrumSepolia, transport });
+const publicClient = createPublicClient({ chain: chainConfig.viemChain, transport });
 const walletClient = createWalletClient({
   account,
-  chain: arbitrumSepolia,
+  chain: chainConfig.viemChain,
   transport,
 });
 
@@ -152,7 +169,8 @@ const usedNoncesAbi = [
 
 const killSwitch = createKillSwitch({
   initial: parseEnvFlag(process.env.KILL_SWITCH),
-  initialChains: parseChainKillSwitches(process.env),
+  initialChains: parseChainKillSwitches(process.env, SUPPORTED_CHAINS),
+  supportedChains: SUPPORTED_CHAINS,
   dataDir: DATA_DIR,
 });
 const idempotencyStore = createIdempotencyStore({ dataDir: DATA_DIR });
@@ -187,10 +205,26 @@ const baseLiveStatus = createLiveStatus({
   healthTimeoutMs: HEALTH_RPC_TIMEOUT_MS,
 });
 
+const ALERT_CONFIG = parseAlertConfig(process.env, { networkMode: NETWORK_MODE });
+const alertMonitor = createAlertMonitor({
+  publicClient,
+  relayerAddress: account.address,
+  chainId: CHAIN_ID,
+  minBalanceWei: ALERT_CONFIG.minBalanceWei,
+  stuckTxAgeMs: ALERT_CONFIG.stuckTxAgeMs,
+  cooldownMs: ALERT_CONFIG.cooldownMs,
+  webhookUrl: ALERT_CONFIG.webhookUrl,
+  webhookTimeoutMs: ALERT_CONFIG.webhookTimeoutMs,
+});
+
 async function liveStatus() {
   return {
     ...(await baseLiveStatus()),
+    networkMode: NETWORK_MODE,
+    chainName: chainConfig.name,
+    rpcEndpoints: RPC_URLS.length,
     pointsHook: pointsPushEnabled(process.env),
+    alerts: alertMonitor.status(),
     sanctions: sanctions.status(),
   };
 }
@@ -205,6 +239,10 @@ const buildQuote = createBuildQuote({
   swap: SWAP,
   relayerAddress: account.address,
   chainId: CHAIN_ID,
+  routerMode: NETWORK_MODE === "mainnet" ? "uniswap-v3" : "demo",
+  wethAddress: process.env.WETH_ADDRESS || chainConfig.weth || "",
+  quoterAddress: process.env.QUOTER_V2_ADDRESS || chainConfig.quoterV2 || "",
+  poolFee: process.env.UNISWAP_POOL_FEE ? Number(process.env.UNISWAP_POOL_FEE) : undefined,
 });
 
 function asOrder(raw) {
@@ -369,7 +407,12 @@ async function submitRescue(body) {
   try {
     const order = asOrder(body.order);
     const swapData =
-      body.swapData || encodeSwapData(order.tokenIn, order.amountSwap, order.nativeTo);
+      body.swapData ||
+      (typeof NETWORK_MODE !== "undefined" && NETWORK_MODE === "mainnet"
+        ? (() => {
+            throw fail(400, "invalid_swap_data", "The swap data isn't valid. Please get a new quote and try again.");
+          })()
+        : encodeSwapData(order.tokenIn, order.amountSwap, order.nativeTo));
     if (keccak256(swapData) !== order.pathHash) {
       throw fail(400, "path_mismatch", PATH_MISMATCH_MESSAGE);
     }
@@ -489,6 +532,11 @@ async function submitRescue(body) {
     );
     if (verifiedInclusion) {
       await idempotencyStore.recordConfirmed(intent, { txHash, orderDigest: call.txInputHash });
+      alertMonitor.clearPendingTx(txHash);
+    } else {
+      alertMonitor.trackPendingTx(txHash, {
+        nonce: signed?.parsed?.nonce !== undefined && signed?.parsed?.nonce !== null ? signed.parsed.nonce.toString() : undefined,
+      });
     }
     nonceStore.markConsumed(order.user, order.nonce);
     const parsed = signed.parsed;
@@ -646,6 +694,7 @@ const limitLabel = (value) => (value == null ? "off" : String(value));
 const PROVEN_POINTS_TX = "0x044e4ba0a0a1712024acafd2c43ddeaeeec0e2b12183d87bdf4dc070eab9d68f";
 
 function replayProvenPoints() {
+  if (NETWORK_MODE !== "testnet" || CHAIN_ID !== 421614) return;
   if (process.env.QA_POINTS_TARGET) return;
   if (!pointsPushEnabled(process.env)) return;
   const job = deliverPointsNotify({
@@ -664,7 +713,9 @@ function replayProvenPoints() {
 
 server.listen(PORT, HOST, () => {
   console.log(
-    `relayer listening on ${HOST}:${PORT} stubRpc=false swap=${SWAP} relayer=${account.address} chain=${CHAIN_ID} paused=${killSwitch.isPaused()} rpcTimeoutMs=${RPC_TIMEOUT_MS} dataDir=${DATA_DIR} walletLimit=${limitLabel(RESCUE_LIMITS.perWallet)} ipLimit=${limitLabel(RESCUE_LIMITS.perIp)} windowMs=${RESCUE_LIMITS.windowMs} trustedProxyHops=${TRUSTED_PROXY_HOPS} pointsHook=${pointsPushEnabled(process.env)}`,
+    `relayer listening on ${HOST}:${PORT} stubRpc=false swap=${SWAP} relayer=${account.address} mode=${NETWORK_MODE} chain=${CHAIN_ID} (${chainConfig.name}) rpcEndpoints=${RPC_URLS.length} (${RPC_URLS.map(redactRpcUrl).join(',')}) paused=${killSwitch.isPaused()} rpcTimeoutMs=${RPC_TIMEOUT_MS} dataDir=${DATA_DIR} walletLimit=${limitLabel(RESCUE_LIMITS.perWallet)} ipLimit=${limitLabel(RESCUE_LIMITS.perIp)} windowMs=${RESCUE_LIMITS.windowMs} trustedProxyHops=${TRUSTED_PROXY_HOPS} pointsHook=${pointsPushEnabled(process.env)}`,
   );
+  alertMonitor.start(ALERT_CONFIG.pollIntervalMs);
+  void alertMonitor.checkBalance();
   replayProvenPoints();
 });

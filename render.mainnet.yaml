@@ -1,0 +1,71 @@
+# Mainnet Relayer Render Blueprint (config only; kept strictly separate from testnet render.yaml).
+# Nothing is provisioned automatically. Provisioning a Render Disk incurs monthly hosting cost.
+# Requires Spencer's explicit mainnet approval before deploying.
+
+services:
+  - type: web
+    name: stranded-relayer-base-mainnet
+    runtime: node
+    plan: starter
+    rootDir: relayer
+    buildCommand: npm ci
+    startCommand: node server.mjs
+    healthCheckPath: /health
+    disk:
+      name: stranded-relayer-data
+      mountPath: /var/data/stranded-relayer
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NETWORK_MODE
+        value: "mainnet"
+      # Supported mainnet chains: 1 (Ethereum), 8453 (Base), 42161 (Arbitrum One).
+      - key: CHAIN_ID
+        value: "8453"
+      # Export in Render dashboard only. Never commit keys or keyed RPC URLs.
+      - key: RELAYER_PRIVATE_KEY
+        sync: false
+      - key: GAS_RESCUE_SWAP_ADDRESS
+        sync: false
+      # Base canonical Uniswap V3 SwapRouter02 (config/mainnet/allowlist.json).
+      - key: ROUTER_ADDRESS
+        value: "0x2626664c2603336E57B271c5C0b26F421741e481"
+      # Base native Circle USDC (EIP-2612).
+      - key: TOKEN_ADDRESS
+        value: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+      - key: FEE_TO
+        sync: false
+      # Comma-separated failover RPC endpoints (pinned to CHAIN_ID at runtime).
+      - key: RPC_URLS
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: KILL_SWITCH
+        value: "0"
+      - key: ADMIN_SECRET
+        sync: false
+      - key: DATA_DIR
+        value: "/var/data/stranded-relayer"
+      - key: REQUIRE_PERSISTENT_DATA_DIR
+        value: "1"
+      - key: MIN_RELAYER_BALANCE_ETH
+        value: "0.05"
+      - key: STUCK_TX_AGE_MS
+        value: "120000"
+      - key: ALERT_COOLDOWN_MS
+        value: "300000"
+      - key: ALERT_WEBHOOK_URL
+        sync: false
+      - key: ALERT_WEBHOOK_TIMEOUT_MS
+        value: "5000"
+      - key: BROADCAST_MAX_ATTEMPTS
+        value: "3"
+      - key: BROADCAST_RETRY_BASE_MS
+        value: "200"
+      - key: SANCTIONS_MAX_AGE_HOURS
+        value: "168"
+      - key: SANCTIONS_MIN_EVM_ADDRESSES
+        value: "50"
+      - key: SANCTIONS_REFRESH_HOURS
+        value: "24"

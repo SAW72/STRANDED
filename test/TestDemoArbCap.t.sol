@@ -117,7 +117,7 @@ contract TestDemoArbCapTest is Test {
     ) internal returns (TestDemoSteps steps) {
         vm.chainId(421_614);
         MockWETH weth = new MockWETH();
-        GasRescueSwap liveSwap = new GasRescueSwap(OWNER, RELAYER, address(weth), address(0));
+        GasRescueSwap liveSwap = new GasRescueSwap(OWNER, RELAYER, address(weth), address(0), _testnetChainIds());
         vm.startPrank(OWNER);
         liveSwap.setRouterAllowed(ARB_ROUTER, true);
         liveSwap.setEip2612Token(ARB_SDEMO, true);
@@ -173,7 +173,7 @@ contract TestDemoArbCapTest is Test {
         faucet = new TestDemoFaucet();
         token = faucet.token();
         MockWETH weth = new MockWETH();
-        swap = new GasRescueSwap(demoOwner, demoRelayer, address(weth), address(0));
+        swap = new GasRescueSwap(demoOwner, demoRelayer, address(weth), address(0), _testnetChainIds());
         router = new LockedDemoSwapRouter(demoOwner, address(swap), numerator, 1e18, maxPayout);
         vm.deal(address(router), routerEth);
         vm.startPrank(demoOwner);
@@ -240,4 +240,10 @@ contract TestDemoArbCapTest is Test {
         swap.rescueWithPermit(order, orderSig, v, r, s, swapData);
         paid = nativeTo.balance - beforeBal;
     }
+}
+
+function _testnetChainIds() pure returns (uint256[] memory ids) {
+    ids = new uint256[](2);
+    ids[0] = 84_532;
+    ids[1] = 421_614;
 }

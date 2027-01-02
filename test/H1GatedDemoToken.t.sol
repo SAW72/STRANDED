@@ -44,7 +44,7 @@ contract H1GatedDemoTokenTest is Test {
         feeTo = makeAddr("feeTo");
         vm.deal(relayer, 1 ether);
         weth = new MockWETH();
-        rescue = new GasRescueSwap(owner, relayer, address(weth), address(0));
+        rescue = new GasRescueSwap(owner, relayer, address(weth), address(0), _testnetChainIds());
         router = new LockedDemoSwapRouter{value: ROUTER_INVENTORY}(
             owner, address(rescue), RATE_NUMERATOR, RATE_DENOMINATOR, MAX_PAYOUT
         );
@@ -321,4 +321,10 @@ contract H1GatedDemoTokenTest is Test {
         bytes32 digest = keccak256(abi.encodePacked("\x19\x01", IERC20Permit(token).DOMAIN_SEPARATOR(), structHash));
         (v, r, s) = vm.sign(pk, digest);
     }
+}
+
+function _testnetChainIds() pure returns (uint256[] memory ids) {
+    ids = new uint256[](2);
+    ids[0] = 84_532;
+    ids[1] = 421_614;
 }

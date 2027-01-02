@@ -107,6 +107,51 @@ jobs:
       - name: Test
         run: npm test
 
+# Local Anvil fork test of Base mainnet USDC rescue (read-only public RPC, no secrets, no broadcast).
+  base-mainnet-fork:
+    name: Base mainnet fork rescue test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Assert no relayer key in this job
+        shell: bash
+        run: |
+          set +x
+          if [ -n "${RELAYER_PRIVATE_KEY+x}" ]; then
+            echo "RELAYER_PRIVATE_KEY must not be wired into the local fork test"
+            exit 1
+          fi
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09 # v1.9.1
+        with:
+          version: v1.8.5
+
+      - name: Build GasRescueSwap artifact
+        run: forge build
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: relayer/package-lock.json
+
+      - name: Install relayer deps
+        working-directory: relayer
+        run: npm ci
+
+      - name: Run local Base mainnet Anvil fork rescue test
+        working-directory: relayer
+        env:
+          RUN_BASE_FORK_TEST: "1"
+        run: node --test test/baseMainnetFork.test.mjs
+
   # Manual run only: inject the secret at runtime via step env (masking-safe).
   runtime:
     name: Runtime secret wiring

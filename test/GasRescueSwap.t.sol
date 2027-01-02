@@ -66,7 +66,7 @@ contract GasRescueSwapTest is Test {
         vm.deal(address(router), 50 ether);
         router.setPayAmount(0.05 ether);
 
-        rescue = new GasRescueSwap(owner, relayer, address(weth), address(0));
+        rescue = new GasRescueSwap(owner, relayer, address(weth), address(0), _testnetChainIds());
         token = new MockERC20Permit("Mock USD", "mUSD");
         token.mint(user, 1000 ether);
 
@@ -86,8 +86,8 @@ contract GasRescueSwapTest is Test {
         vm.prank(relayer);
         rescue.rescueWithPermit(order, orderSig, v, r, s, swapData);
 
-        assertEq(token.balanceOf(feeTo), 3 ether, "feeAmount in tokenIn to feeTo");
-        assertEq(token.balanceOf(moveOut), 87 ether, "remainder ERC20 to `to`");
+        assertEq(token.balanceOf(feeTo), 1 ether, "feeAmount in tokenIn to feeTo");
+        assertEq(token.balanceOf(moveOut), 89 ether, "remainder ERC20 to `to`");
         assertEq(token.balanceOf(user), 900 ether, "unspent stays with user");
         assertEq(token.balanceOf(relayer), relayerTokenBefore, "never pay msg.sender tokens");
         assertEq(token.balanceOf(address(rescue)), 0);
@@ -115,7 +115,7 @@ contract GasRescueSwapTest is Test {
         assertEq(weth.balanceOf(address(rescue)), 0);
         assertEq(address(rescue).balance, 0);
         assertEq(token.balanceOf(address(rescue)), 0);
-        assertEq(token.balanceOf(moveOut), 87 ether);
+        assertEq(token.balanceOf(moveOut), 89 ether);
     }
 
     function test_happyPath_arbSepolia() public {
@@ -127,7 +127,7 @@ contract GasRescueSwapTest is Test {
         rescue.rescueWithPermit(order, orderSig, v, r, s, swapData);
 
         assertEq(nativeTo.balance, 0.05 ether);
-        assertEq(token.balanceOf(moveOut), 87 ether);
+        assertEq(token.balanceOf(moveOut), 89 ether);
         assertEq(token.balanceOf(address(rescue)), 0);
         assertEq(weth.balanceOf(address(rescue)), 0);
         assertEq(address(rescue).balance, 0);
@@ -177,7 +177,7 @@ contract GasRescueSwapTest is Test {
         rescue.rescueWithPermit(order, orderSig, v, r, s, swapData);
 
         IGasRescueSwap.Order memory mutated = order;
-        mutated.feeAmount = 4 ether;
+        mutated.feeAmount = 0.5 ether;
         (bytes memory orderSig2, uint8 v2, bytes32 r2, bytes32 s2) =
             _signOrderAndPermit(mutated, address(token), USER_PK);
 
@@ -340,8 +340,8 @@ contract GasRescueSwapTest is Test {
         vm.prank(relayer);
         p2rescue.rescueWithPermit2(order, orderSig, 0, hex"00", swapData);
 
-        assertEq(token.balanceOf(feeTo), 3 ether);
-        assertEq(token.balanceOf(moveOut), 87 ether);
+        assertEq(token.balanceOf(feeTo), 1 ether);
+        assertEq(token.balanceOf(moveOut), 89 ether);
         assertEq(nativeTo.balance, 0.05 ether);
         assertEq(token.balanceOf(address(rescue)), 0);
         assertEq(weth.balanceOf(address(rescue)), 0);
@@ -549,16 +549,16 @@ contract GasRescueSwapTest is Test {
 
     function test_constructor_ownerEqualsRelayerReverts() public {
         vm.expectRevert(GasRescueSwap.OwnerIsRelayer.selector);
-        new GasRescueSwap(owner, owner, address(weth), address(0));
+        new GasRescueSwap(owner, owner, address(weth), address(0), _testnetChainIds());
     }
 
     function test_constructor_nonCanonicalPermit2Reverts() public {
         vm.expectRevert(GasRescueSwap.InvalidPermit2.selector);
-        new GasRescueSwap(owner, relayer, address(weth), makeAddr("evilPermit2"));
+        new GasRescueSwap(owner, relayer, address(weth), makeAddr("evilPermit2"), _testnetChainIds());
     }
 
     function test_constructor_canonicalPermit2AcceptedDisabled() public {
-        GasRescueSwap wired = new GasRescueSwap(owner, relayer, address(weth), CANONICAL_PERMIT2);
+        GasRescueSwap wired = new GasRescueSwap(owner, relayer, address(weth), CANONICAL_PERMIT2, _testnetChainIds());
         assertEq(address(wired.permit2()), CANONICAL_PERMIT2);
         assertFalse(wired.permit2Enabled(), "Permit2 stays disabled by default");
     }
@@ -734,7 +734,8 @@ contract GasRescueSwapTest is Test {
         // Owner is a contract with no receive/fallback — direct ETH push would revert.
         // Wrap-and-transfer path must still succeed; donated ETH becomes WETH on owner.
         NonReceivingOwner badOwner = new NonReceivingOwner();
-        GasRescueSwap badRescue = new GasRescueSwap(address(badOwner), relayer, address(weth), address(0));
+        GasRescueSwap badRescue =
+            new GasRescueSwap(address(badOwner), relayer, address(weth), address(0), _testnetChainIds());
 
         vm.prank(address(badOwner));
         badRescue.setEip2612Token(address(token), true);
@@ -797,7 +798,7 @@ contract GasRescueSwapTest is Test {
     }
 
     function _newSwapWithPermit2() internal returns (GasRescueSwap p2rescue) {
-        p2rescue = new GasRescueSwap(owner, relayer, address(weth), CANONICAL_PERMIT2);
+        p2rescue = new GasRescueSwap(owner, relayer, address(weth), CANONICAL_PERMIT2, _testnetChainIds());
         vm.startPrank(owner);
         p2rescue.setEip2612Token(address(token), true);
         p2rescue.setRouterAllowed(address(router), true);
@@ -821,7 +822,7 @@ contract GasRescueSwapTest is Test {
             user: user,
             tokenIn: tokenIn,
             amountIn: 100 ether,
-            feeAmount: 3 ether,
+            feeAmount: 1 ether,
             feeTo: feeTo,
             amountSwap: 10 ether,
             minAmountOut: 0.01 ether,
@@ -991,4 +992,10 @@ contract GreedyPermit2 is IPermit2 {
             require(token.transferFrom(owner, extraTo, extra));
         }
     }
+}
+
+function _testnetChainIds() pure returns (uint256[] memory ids) {
+    ids = new uint256[](2);
+    ids[0] = 84_532;
+    ids[1] = 421_614;
 }

@@ -55,7 +55,7 @@ services:
       - key: VITE_GAS_RESCUE_ADDRESS_ARB_SEPOLIA
         value: "0x65e712222745A8FCCbF038A90Fa75caB0867993D"
       - key: VITE_TOKEN_ADDRESS_ARB_SEPOLIA
-        value: "0xE3cb1AC5EDc70D3a85250a8c00cBe3A45AFc616C"
+        value: "0x0EAfC1151CfbAFBFDa307C7C8F40Ae2dF5dAaBD7"
       - key: VITE_RELAYER_URL_ARB_SEPOLIA
         fromService:
           type: web
@@ -81,9 +81,9 @@ services:
       - key: GAS_RESCUE_SWAP_ADDRESS
         value: "0x65e712222745A8FCCbF038A90Fa75caB0867993D"
       - key: TOKEN_ADDRESS
-        value: "0xE3cb1AC5EDc70D3a85250a8c00cBe3A45AFc616C"
+        value: "0x0EAfC1151CfbAFBFDa307C7C8F40Ae2dF5dAaBD7"
       - key: DEMO_TOKEN
-        value: "0xE3cb1AC5EDc70D3a85250a8c00cBe3A45AFc616C"
+        value: "0x0EAfC1151CfbAFBFDa307C7C8F40Ae2dF5dAaBD7"
       # LockedDemoSwapRouter (migrated 2026-10-01). Retired open router
       # 0x680410c7f64e06EB7e80dc7B5c149f7855e225A8 is delisted. Live
       # stranded-relayer-arb ROUTER_ADDRESS has been this value since

@@ -57,7 +57,7 @@ contract F5F6AuditTest is Test {
         vm.deal(address(router), 50 ether);
         router.setPayAmount(0.05 ether);
 
-        rescue = new GasRescueSwap(owner, relayer, address(weth), address(0));
+        rescue = new GasRescueSwap(owner, relayer, address(weth), address(0), _testnetChainIds());
         tokenIn = new MockERC20Permit("Mock USD", "mUSD");
         otherToken = new MockERC20("Other", "OTH");
         tokenIn.mint(user, 1000 ether);
@@ -101,7 +101,7 @@ contract F5F6AuditTest is Test {
         assertEq(otherToken.balanceOf(user), 0);
 
         vm.expectRevert(GasRescueSwap.InvalidPermit2.selector);
-        new GasRescueSwap(owner, relayer, address(weth), address(evil));
+        new GasRescueSwap(owner, relayer, address(weth), address(evil), _testnetChainIds());
     }
 
     /// @dev F-5 fix: constructor accepts only address(0) or canonical Uniswap
@@ -109,9 +109,9 @@ contract F5F6AuditTest is Test {
     function test_F5_fix_requireCanonicalWouldBlockEvilWiring() public {
         address evil = makeAddr("evilPermit2");
         vm.expectRevert(GasRescueSwap.InvalidPermit2.selector);
-        new GasRescueSwap(owner, relayer, address(weth), evil);
+        new GasRescueSwap(owner, relayer, address(weth), evil, _testnetChainIds());
 
-        GasRescueSwap unwired = new GasRescueSwap(owner, relayer, address(weth), address(0));
+        GasRescueSwap unwired = new GasRescueSwap(owner, relayer, address(weth), address(0), _testnetChainIds());
         assertEq(address(unwired.permit2()), address(0));
         assertFalse(unwired.permit2Enabled());
 
@@ -123,7 +123,7 @@ contract F5F6AuditTest is Test {
         vm.expectRevert(GasRescueSwap.ZeroAddress.selector);
         unwired.setPermit2Enabled(true);
 
-        GasRescueSwap wired = new GasRescueSwap(owner, relayer, address(weth), CANONICAL_PERMIT2);
+        GasRescueSwap wired = new GasRescueSwap(owner, relayer, address(weth), CANONICAL_PERMIT2, _testnetChainIds());
         assertEq(address(wired.permit2()), CANONICAL_PERMIT2);
         assertEq(wired.CANONICAL_PERMIT2(), CANONICAL_PERMIT2);
         assertFalse(wired.permit2Enabled(), "Permit2 stays disabled by default");
@@ -172,7 +172,7 @@ contract F5F6AuditTest is Test {
             user: user,
             tokenIn: address(siphon),
             amountIn: 100 ether,
-            feeAmount: 3 ether,
+            feeAmount: 1 ether,
             feeTo: feeTo,
             amountSwap: 10 ether,
             minAmountOut: 0.01 ether,
@@ -230,7 +230,7 @@ contract F5F6AuditTest is Test {
             user: user,
             tokenIn: token_,
             amountIn: 100 ether,
-            feeAmount: 3 ether,
+            feeAmount: 1 ether,
             feeTo: feeTo,
             amountSwap: 10 ether,
             minAmountOut: 0.01 ether,
@@ -269,4 +269,10 @@ contract F5F6AuditTest is Test {
         bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash));
         (v, r, s) = vm.sign(pk, digest);
     }
+}
+
+function _testnetChainIds() pure returns (uint256[] memory ids) {
+    ids = new uint256[](2);
+    ids[0] = 84_532;
+    ids[1] = 421_614;
 }

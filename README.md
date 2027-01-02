@@ -45,6 +45,13 @@ Native recipient field is **`nativeTo`** (not `safeRecipient`).
 - Permit2 address is **constructor-immutable**: `address(0)` (unwired) or canonical Uniswap Permit2 `0x000000000022D473030F116dDEE9F6B43aC78BA3`. Any other constructor address reverts. Gated off by default (`permit2Enabled = false`). `setPermit2` reverts; owner may only toggle `setPermit2Enabled` for the frozen address. `rescueWithPermit2` reverts `NoGaslessAuth` unless enabled. The pull uses `permitWitnessTransferFrom` with the Order struct hash as witness, then requires the user's `balanceOf` drop == `amountIn`.
 - Non-permit tokens with Permit2 disabled fail closed. There is no “just transferFrom” path.
 
+
+### Mainnet Token Limits (M-5, M-9)
+
+- **DAI, USDT, WBTC, and WETH (M-5):** `GasRescueSwap.rescueWithPermit` uses standard EIP-2612 `permit(owner, spender, value, deadline, v, r, s)`. Mainnet **DAI** uses legacy non-EIP-2612 `permit(holder, spender, nonce, expiry, allowed, v, r, s)` (DAI-permit support is intentionally not added). **USDT**, **WBTC**, and **WETH** do not implement `permit()`. A wallet with 0 native ETH and no prior on-chain approval to canonical Permit2 cannot rescue these tokens via `GasRescueSwap`. Only verified EIP-2612 tokens (such as native Circle USDC, EURC, cbBTC, and Arbitrum ARB) support zero-prior-approval 0-ETH rescues.
+- **No Rebasing or Fee-on-Transfer Tokens (M-9):** Rebasing tokens (such as Lido `stETH`) and fee-on-transfer tokens are kept off the mainnet allowlist because `GasRescueSwap` enforces exact wei balance deltas and zero end-of-tx dust. Use non-rebasing wrapped equivalents where applicable.
+- See `docs/MAINNET-CONFIG.md` and `config/mainnet/allowlist.json` for the separate mainnet allowlist, verified canonical addresses, Permit2 decision, and dry-run deploy scripts.
+
 ### Sequence (`rescueWithPermit` / `rescueWithPermit2`)
 
 Modifiers: `nonReentrant`, `whenNotPaused`, `onlyRelayer`.

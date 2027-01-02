@@ -10,6 +10,7 @@ import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Permit} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Permit.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 import {IGasRescueSwap} from "./interfaces/IGasRescueSwap.sol";
 import {IGasRescueSwapProof} from "./interfaces/IGasRescueSwapProof.sol";
@@ -18,15 +19,17 @@ import {IWETH} from "./interfaces/IWETH.sol";
 
 /// @title GasRescueSwap
 /// @notice Scout #1 product: swap a slice of stranded `tokenIn` for native gas and
-///         same-chain move-out of the remainder to `to`. Non-proxy. Testnet only.
+///         same-chain move-out of the remainder to `to`. Non-proxy.
 ///         Never treats `msg.sender` as a user/fee/native/remainder substitute.
-///         Owner is `Ownable2Step`; `renounceOwnership` is disabled. The same
-///         owner pauses and unpauses. Mainnet must use a multisig or timelock
-///         for the owner role (docs-only; not deployed here).
+///         Owner is `Ownable2Step`; `renounceOwnership` is disabled. Mainnet
+///         deployments must pass a multisig behind a timelock as `initialOwner`.
+///         Allowed chain IDs are constructor-frozen.
 contract GasRescueSwap is IGasRescueSwap, IGasRescueSwapProof, Ownable2Step, Pausable, ReentrancyGuard, EIP712 {
     using SafeERC20 for IERC20;
 
     uint256 public constant BASE_SEPOLIA_CHAIN_ID = 84_532;
+    uint256 public constant MAX_FEE_BPS = 100;
+    uint256 public constant BPS_DENOMINATOR = 10_000;
     uint256 public constant ARB_SEPOLIA_CHAIN_ID = 421_614;
 
     bytes32 public constant ORDER_TYPEHASH = keccak256(
@@ -47,7 +50,6 @@ contract GasRescueSwap is IGasRescueSwap, IGasRescueSwapProof, Ownable2Step, Pau
     IPermit2 public immutable permit2;
     /// @dev Fail closed. Default false; owner may only toggle the frozen `permit2`.
     bool public permit2Enabled;
-
     mapping(address relayer => bool allowed) public override relayers;
     mapping(address token => bool allowed) public allowedTokens;
     mapping(address token => bool allowed) public eip2612Tokens;
@@ -56,6 +58,10 @@ contract GasRescueSwap is IGasRescueSwap, IGasRescueSwapProof, Ownable2Step, Pau
     /// @dev Per-job receipt for `StrandedRegistry.claimFind`. Binds token, amount,
     ///      and the relayer that executed the rescue. Empty (zero) until a success.
     mapping(address user => mapping(uint256 nonce => RescueReceipt)) public override rescueReceipt;
+    /// @dev Recipient for swept dust donations. Defaults to `initialOwner`;
+    ///      owner-updatable so a blocklisted owner cannot DoS rescues (M-6).
+    address public dustRecipient;
+    mapping(uint256 chainId => bool allowed) public allowedChains;
 
     event RelayerUpdated(address indexed relayer, bool allowed);
     event TokenAllowed(address indexed token, bool allowed);
@@ -74,6 +80,10 @@ contract GasRescueSwap is IGasRescueSwap, IGasRescueSwapProof, Ownable2Step, Pau
         uint256 nonce,
         address relayer
     );
+    event ChainAllowed(uint256 indexed chainId);
+    event DustRecipientUpdated(address indexed previousRecipient, address indexed newRecipient);
+    event NonceCancelled(address indexed user, uint256 indexed nonce);
+    event StuckTokenSwept(address indexed token, uint256 amount, address indexed to);
     event DustSwept(address indexed token, uint256 amount, address indexed to);
 
     error NotRelayer();
@@ -98,6 +108,10 @@ contract GasRescueSwap is IGasRescueSwap, IGasRescueSwapProof, Ownable2Step, Pau
     error OwnershipCannotBeRenounced();
     error Permit2Immutable();
     error InvalidPermit2();
+    error PermitFailed();
+    error TokenIsAllowlisted();
+    error InvalidRecipient();
+    error FeeTooHigh();
 
     modifier onlyRelayer() {
         if (!relayers[msg.sender]) revert NotRelayer();
@@ -109,14 +123,25 @@ contract GasRescueSwap is IGasRescueSwap, IGasRescueSwapProof, Ownable2Step, Pau
         address initialOwner,
         address initialRelayer,
         address weth_,
-        address permit2_
+        address permit2_,
+        uint256[] memory allowedChainIds_
     ) Ownable(initialOwner) EIP712("StewardGasRescue", "1") {
         if (initialOwner == address(0) || weth_ == address(0)) revert ZeroAddress();
         if (initialRelayer == initialOwner) revert OwnerIsRelayer();
         if (permit2_ != address(0) && permit2_ != CANONICAL_PERMIT2) revert InvalidPermit2();
+        if (allowedChainIds_.length == 0) revert WrongChain();
+        for (uint256 i = 0; i < allowedChainIds_.length; i++) {
+            uint256 cid = allowedChainIds_[i];
+            if (cid == 0) revert WrongChain();
+            allowedChains[cid] = true;
+            emit ChainAllowed(cid);
+        }
+        if (!allowedChains[block.chainid]) revert WrongChain();
         weth = IWETH(weth_);
         permit2 = IPermit2(permit2_);
-        // permit2Enabled stays false — owner must call setPermit2Enabled after deploy.
+        dustRecipient = initialOwner;
+        emit DustRecipientUpdated(address(0), initialOwner);
+        // permit2Enabled stays false -- owner must call setPermit2Enabled after deploy.
         if (initialRelayer != address(0)) {
             relayers[initialRelayer] = true;
             emit RelayerUpdated(initialRelayer, true);
@@ -151,7 +176,8 @@ contract GasRescueSwap is IGasRescueSwap, IGasRescueSwapProof, Ownable2Step, Pau
         emit RelayerUpdated(relayer, allowed);
     }
 
-    /// @notice Allowlist a `tokenIn` for rescues. Do not allowlist hostile tokens.
+    /// @notice Allowlist a `tokenIn` for rescues. Do not allowlist hostile, fee-on-transfer,
+    ///         or rebasing tokens (e.g. stETH); exact-delta invariants require standard ERC-20s (M-9).
     function setTokenAllowed(
         address token,
         bool allowed
@@ -217,6 +243,42 @@ contract GasRescueSwap is IGasRescueSwap, IGasRescueSwapProof, Ownable2Step, Pau
         _unpause();
     }
 
+    /// @notice Update the recipient for swept dust donations (M-6).
+    function setDustRecipient(
+        address newRecipient
+    ) external onlyOwner {
+        if (newRecipient == address(0)) revert ZeroAddress();
+        if (newRecipient == address(this)) revert InvalidRecipient();
+        address prev = dustRecipient;
+        dustRecipient = newRecipient;
+        emit DustRecipientUpdated(prev, newRecipient);
+    }
+
+    /// @notice Cancel an unused Order nonce on-chain before deadline (M-7).
+    /// @dev Callable even while paused so users can always invalidate signed orders.
+    function cancelNonce(
+        uint256 nonce
+    ) external {
+        usedNonces[msg.sender][nonce] = true;
+        emit NonceCancelled(msg.sender, nonce);
+    }
+
+    /// @notice Recover non-allowlisted ERC-20 tokens sent directly to this contract (M-8).
+    /// @dev Refuses allowlisted rescue tokens. Contract holds zero user funds between txs.
+    function sweepStuckToken(
+        address token,
+        address to
+    ) external onlyOwner nonReentrant {
+        if (token == address(0) || to == address(0)) revert ZeroAddress();
+        if (to == address(this)) revert InvalidRecipient();
+        if (allowedTokens[token]) revert TokenIsAllowlisted();
+        uint256 bal = IERC20(token).balanceOf(address(this));
+        if (bal > 0) {
+            IERC20(token).safeTransfer(to, bal);
+            emit StuckTokenSwept(token, bal, to);
+        }
+    }
+
     function DOMAIN_SEPARATOR() external view returns (bytes32) {
         return _domainSeparatorV4();
     }
@@ -274,7 +336,12 @@ contract GasRescueSwap is IGasRescueSwap, IGasRescueSwapProof, Ownable2Step, Pau
         // tokenIn is swept only when it is not WETH (WETH path already handled).
         _sweepDust(order.tokenIn);
 
-        IERC20Permit(order.tokenIn).permit(order.user, address(this), order.amountIn, order.deadline, v, r, s);
+        try IERC20Permit(order.tokenIn).permit(order.user, address(this), order.amountIn, order.deadline, v, r, s) {}
+        catch {
+            if (IERC20(order.tokenIn).allowance(order.user, address(this)) < order.amountIn) {
+                revert PermitFailed();
+            }
+        }
         uint256 nativeOut = _pullSwapAndSettle(order, swapData);
         _emitRescued(order, nativeOut);
     }
@@ -346,7 +413,7 @@ contract GasRescueSwap is IGasRescueSwap, IGasRescueSwapProof, Ownable2Step, Pau
     function _checkOrder(
         Order calldata order
     ) internal view {
-        if (!_isAllowedTestnet(block.chainid) || order.chainId != block.chainid) revert WrongChain();
+        if (!allowedChains[block.chainid] || order.chainId != block.chainid) revert WrongChain();
         if (
             order.user == address(0) || order.tokenIn == address(0) || order.feeTo == address(0)
                 || order.to == address(0) || order.nativeTo == address(0) || order.router == address(0)
@@ -361,17 +428,17 @@ contract GasRescueSwap is IGasRescueSwap, IGasRescueSwapProof, Ownable2Step, Pau
         if (order.amountSwap > order.amountIn || order.feeAmount > order.amountIn - order.amountSwap) {
             revert InvalidOrder();
         }
+        // On-chain 1% fee cap guard (SCA P-1); fee math itself is unchanged.
+        if (order.feeAmount > Math.mulDiv(order.amountIn, MAX_FEE_BPS, BPS_DENOMINATOR)) {
+            revert FeeTooHigh();
+        }
         if (block.timestamp > order.deadline) revert ExpiredDeadline();
         if (!allowedTokens[order.tokenIn]) revert TokenNotAllowed();
         if (!allowedRouters[order.router]) revert RouterNotAllowed();
         if (usedNonces[order.user][order.nonce]) revert UsedNonce();
     }
 
-    function _isAllowedTestnet(
-        uint256 chainId
-    ) internal pure returns (bool) {
-        return chainId == BASE_SEPOLIA_CHAIN_ID || chainId == ARB_SEPOLIA_CHAIN_ID;
-    }
+
 
     function _pullSwapAndSettle(
         Order calldata order,
@@ -464,23 +531,24 @@ contract GasRescueSwap is IGasRescueSwap, IGasRescueSwapProof, Ownable2Step, Pau
         address tokenIn
     ) internal {
         uint256 ethDust = address(this).balance;
+        address recipient = dustRecipient;
         if (ethDust > 0) {
             weth.deposit{value: ethDust}();
-            IERC20(address(weth)).safeTransfer(owner(), ethDust);
-            emit DustSwept(address(0), ethDust, owner());
+            IERC20(address(weth)).safeTransfer(recipient, ethDust);
+            emit DustSwept(address(0), ethDust, recipient);
         }
 
         uint256 wethDust = weth.balanceOf(address(this));
         if (wethDust > 0) {
-            IERC20(address(weth)).safeTransfer(owner(), wethDust);
-            emit DustSwept(address(weth), wethDust, owner());
+            IERC20(address(weth)).safeTransfer(recipient, wethDust);
+            emit DustSwept(address(weth), wethDust, recipient);
         }
 
         if (tokenIn != address(weth)) {
             uint256 tokenDust = IERC20(tokenIn).balanceOf(address(this));
             if (tokenDust > 0) {
-                IERC20(tokenIn).safeTransfer(owner(), tokenDust);
-                emit DustSwept(tokenIn, tokenDust, owner());
+                IERC20(tokenIn).safeTransfer(recipient, tokenDust);
+                emit DustSwept(tokenIn, tokenDust, recipient);
             }
         }
     }
